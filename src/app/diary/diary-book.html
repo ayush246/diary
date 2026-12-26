@@ -346,6 +346,16 @@
       }
     </div>
     <mat-menu #more="matMenu">
+      <button mat-menu-item type="button" (click)="setUpAutoBackup()">
+        <mat-icon>{{ autoBackupStopped() ? 'sync_problem' : 'sync' }}</mat-icon>
+        <span>{{
+          autoBackupStopped()
+            ? 'Automatic backup has stopped'
+            : autoBackup.state() === 'on'
+              ? 'Automatic backup is on'
+              : 'Automatic backup'
+        }}</span>
+      </button>
       <button mat-menu-item type="button" (click)="backUp()">
         <mat-icon>download</mat-icon>
         <span>Download a backup</span>

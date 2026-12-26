@@ -8,10 +8,10 @@ import {
   viewChild,
 } from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
-import { MatDialogModule, MatDialogRef } from '@angular/material/dialog';
+import { MAT_DIALOG_DATA, MatDialogModule, MatDialogRef } from '@angular/material/dialog';
 import { MatFormFieldModule } from '@angular/material/form-field';
 import { MatInputModule } from '@angular/material/input';
-import { DiaryStore, MIN_PASSCODE } from './diary-store';
+import { DiaryStore, LockState, MIN_PASSCODE } from './diary-store';
 
 /** Asks for the passcode, or for a first one. Closes with true once the diary is unlocked,
  * or with 'restore' to bring back a backup instead. */
@@ -57,7 +57,7 @@ export class LockDialog {
   private readonly repeatField = viewChild<ElementRef<HTMLInputElement>>('repeat');
 
   protected readonly minimum = MIN_PASSCODE;
-  protected readonly state = signal(this.store.lockState());
+  protected readonly state = signal(inject<LockState>(MAT_DIALOG_DATA));
   protected readonly changing = signal(false);
   protected readonly choosing = computed(() => this.state() === 'new' || this.changing());
   protected readonly busy = signal(false);
@@ -91,7 +91,7 @@ export class LockDialog {
     try {
       if (this.state() === 'new') {
         if (await this.store.create(next)) return this.dialog.close(true);
-        this.state.set(this.store.lockState());
+        this.state.set(await this.store.lockState());
         this.error.set('A passcode was already set in another tab. Enter that one.');
       } else {
         const opened = this.changing()

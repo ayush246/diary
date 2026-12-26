@@ -1,4 +1,5 @@
-import type { Lock } from './vault';
+import { mergeSketches } from './sketch';
+import type { Entry, Lock } from './vault';
 
 /** A diary as a file. The entries stay encrypted exactly as they are stored. */
 export interface Backup {
@@ -42,4 +43,12 @@ export function mergeTexts(current: string, restored: string): string {
   if (current.includes(restored)) return current;
   if (restored.includes(current)) return restored;
   return `${current}\n\n${restored}`;
+}
+
+/** Combines two versions of a day. Returns the current one itself when the other adds nothing. */
+export function mergeEntries(current: Entry, other: Entry): Entry {
+  const text = mergeTexts(current.text, other.text);
+  const sketches = mergeSketches(current.sketches ?? [], other.sketches ?? []);
+  if (text === current.text && sketches.length === (current.sketches?.length ?? 0)) return current;
+  return { date: current.date, text, ...(sketches.length ? { sketches } : {}) };
 }

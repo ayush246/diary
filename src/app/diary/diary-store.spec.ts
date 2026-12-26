@@ -1,13 +1,13 @@
 import { TestBed } from '@angular/core/testing';
+import { IDBFactory, IDBKeyRange, IDBObjectStore } from 'fake-indexeddb';
 import { Backup, mergeTexts, parseBackup } from './backup';
 import { DiaryStore } from './diary-store';
 
 const PASSCODE = 'pear tree river';
 
-/** Enough of localStorage for the store, able to run full. */
+/** Enough of localStorage for the store. */
 class FakeStorage {
   readonly items = new Map<string, string>();
-  capacity = Infinity;
   get length() {
     return this.items.size;
   }
@@ -18,7 +18,6 @@ class FakeStorage {
     return this.items.get(key) ?? null;
   }
   setItem(key: string, value: string) {
-    if (!this.items.has(key) && this.items.size >= this.capacity) throw new Error('full');
     this.items.set(key, value);
   }
   removeItem(key: string) {
@@ -26,12 +25,17 @@ class FakeStorage {
   }
 }
 
-let storage: FakeStorage;
+/** Another visit to the same browser. */
+const visit = () => TestBed.runInInjectionContext(() => new DiaryStore());
+
 const browser = () => {
-  storage = new FakeStorage();
-  vi.stubGlobal('localStorage', storage);
-  return TestBed.runInInjectionContext(() => new DiaryStore());
+  vi.stubGlobal('localStorage', new FakeStorage());
+  vi.stubGlobal('indexedDB', new IDBFactory());
+  vi.stubGlobal('IDBKeyRange', IDBKeyRange);
+  return visit();
 };
+
+const stored = (store: DiaryStore) => store.records.all('diary.');
 
 async function diaryWith(entries: Record<string, string>, passcode = PASSCODE) {
   const store = browser();
@@ -39,6 +43,25 @@ async function diaryWith(entries: Record<string, string>, passcode = PASSCODE) {
   for (const [date, text] of Object.entries(entries)) store.save({ date, text });
   await store.flush();
   return store;
+}
+
+/** Lets a number of records be stored, and no more. */
+function fullAfter(records: number) {
+  const put = IDBObjectStore.prototype.put;
+  vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (
+    this: IDBObjectStore,
+    ...args
+  ) {
+    if (records-- <= 0) throw new Error('full');
+    return put.apply(this, args);
+  });
+}
+
+/** Puts a diary back where it used to be kept. */
+async function asBefore(store: DiaryStore) {
+  const records = await stored(store);
+  for (const [key, value] of records) localStorage.setItem(`diary.${key}`, value);
+  await store.records.write(new Map([...records.keys()].map((key) => [`diary.${key}`, null])));
 }
 
 const textsOf = async (store: DiaryStore) =>
@@ -56,7 +79,7 @@ describe('backups', () => {
 
     const store = browser();
     expect(await store.restore(backup, 'something else')).toBeNull();
-    expect(storage.length).toBe(0);
+    expect((await stored(store)).size).toBe(0);
     expect(await store.restore(backup, PASSCODE)).toEqual({ days: 2, unreadable: 0 });
     expect(await textsOf(store)).toEqual({
       '2026-12-01': 'one',
@@ -89,9 +112,10 @@ describe('backups', () => {
     const old = await diaryWith({ '2026-12-01': 'one', '2026-12-02': 'two' });
     const backup = throughFile(await old.backup());
     const store = browser();
-    storage.capacity = 2;
+    fullAfter(2);
     await expect(store.restore(backup, PASSCODE)).rejects.toBeDefined();
-    expect(storage.length).toBe(0);
+    vi.restoreAllMocks();
+    expect((await stored(store)).size).toBe(0);
     expect(store.locked()).toBe(true);
   });
 
@@ -101,8 +125,8 @@ describe('backups', () => {
     store.save({ date: '2026-12-02', text: 'later' });
     await store.flush();
     store.lock();
-    storage.removeItem('diary.lock');
-    expect(store.lockState()).toBe('broken');
+    await store.records.write(new Map([['diary.lock', null]]));
+    expect(await store.lockState()).toBe('broken');
     expect(await store.restore(backup, PASSCODE)).toEqual({ days: 0, unreadable: 0 });
     expect((await store.load()).get('2026-12-02')?.text).toBe('later');
   });
@@ -147,5 +171,81 @@ describe('backups', () => {
     expect(mergeTexts('a b', 'a')).toBe('a b');
     expect(mergeTexts('a', 'a b')).toBe('a b');
     expect(mergeTexts('a', 'b')).toBe('a\n\nb');
+  });
+});
+
+describe('storage', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('moves a diary out of localStorage', async () => {
+    const old = await diaryWith({ '2026-12-01': 'one', '2026-12-02': 'two' });
+    await asBefore(old);
+    localStorage.setItem('diary.theme', 'field');
+    expect(localStorage.length).toBe(4);
+
+    const store = visit();
+    expect(await store.lockState()).toBe('set');
+    expect([...(localStorage as unknown as FakeStorage).items.keys()]).toEqual(['diary.theme']);
+    expect(await store.unlock(PASSCODE)).toBe(true);
+    expect(await textsOf(store)).toEqual({ '2026-12-01': 'one', '2026-12-02': 'two' });
+  });
+
+  it('leaves localStorage alone when the move fails, and tries again', async () => {
+    await asBefore(await diaryWith({ '2026-12-01': 'one', '2026-12-02': 'two' }));
+    fullAfter(1);
+    const store = visit();
+    expect(await store.lockState()).toBe('unsupported');
+    expect(localStorage.length).toBe(3);
+    vi.restoreAllMocks();
+    expect(await store.lockState()).toBe('set');
+    await store.unlock(PASSCODE);
+    expect(await textsOf(store)).toEqual({ '2026-12-01': 'one', '2026-12-02': 'two' });
+  });
+
+  it('merges what an older tab wrote after the move', async () => {
+    const old = await diaryWith({ '2026-12-01': 'from the old tab' });
+    const [sealed] = await old.records.all('diary.sealed.');
+    old.save({ date: '2026-12-01', text: 'from the new tab' });
+    await old.flush();
+    localStorage.setItem(`diary.sealed.${sealed[0]}`, sealed[1]);
+
+    const store = visit();
+    await store.unlock(PASSCODE);
+    const expected = { '2026-12-01': 'from the new tab\n\nfrom the old tab' };
+    expect(await textsOf(store)).toEqual(expected);
+    expect(await textsOf(store)).toEqual(expected);
+    expect(localStorage.length).toBe(0);
+    expect(store.damaged()).toBe(0);
+  });
+
+  it('encrypts entries from before the lock', async () => {
+    const store = await diaryWith({ '2026-12-01': 'one' });
+    localStorage.setItem('diary.entry.2026-12-01', 'plain');
+    expect(await textsOf(store)).toEqual({ '2026-12-01': 'one\n\nplain' });
+    expect(localStorage.length).toBe(0);
+  });
+
+  it('sets damaged records aside without losing them', async () => {
+    const store = await diaryWith({ '2026-12-01': 'one' });
+    const [[name]] = await store.records.all('diary.sealed.');
+    await store.records.write(new Map([[`diary.sealed.${name}`, 'AAAA.AAAA']]));
+    expect((await store.load()).size).toBe(0);
+    expect(store.damaged()).toBe(1);
+    expect([...(await store.records.all('diary.damaged.')).values()]).toEqual(['AAAA.AAAA']);
+  });
+
+  it('keeps unsaved text until there is room again', async () => {
+    const store = await diaryWith({});
+    fullAfter(0);
+    store.save({ date: '2026-12-01', text: 'one' });
+    expect(await store.flush()).toBe(false);
+    expect(store.unsaved).toBe(true);
+    vi.restoreAllMocks();
+    store.save({ date: '2026-12-01', text: 'one more' });
+    expect(await store.flush()).toBe(true);
+    expect(await textsOf(store)).toEqual({ '2026-12-01': 'one more' });
   });
 });

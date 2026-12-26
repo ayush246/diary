@@ -7,11 +7,11 @@ import {
   viewChild,
 } from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
-import { MatDialogModule, MatDialogRef } from '@angular/material/dialog';
+import { MAT_DIALOG_DATA, MatDialogModule, MatDialogRef } from '@angular/material/dialog';
 import { MatFormFieldModule } from '@angular/material/form-field';
 import { MatInputModule } from '@angular/material/input';
 import { Backup, parseBackup } from './backup';
-import { DiaryStore, Restored } from './diary-store';
+import { DiaryStore, LockState, Restored } from './diary-store';
 
 /** Brings back a backup file. Closes with what was restored. */
 @Component({
@@ -81,7 +81,7 @@ export class RestoreDialog {
   private readonly passcode = viewChild<ElementRef<HTMLInputElement>>('passcode');
 
   /** True when there is no working diary here, so the backup brings its own lock. */
-  protected readonly adopting = this.store.lockState() !== 'set';
+  protected readonly adopting = inject<LockState>(MAT_DIALOG_DATA) !== 'set';
   protected readonly backup = signal<Backup | null>(null);
   protected readonly fileName = signal('');
   protected readonly busy = signal(false);

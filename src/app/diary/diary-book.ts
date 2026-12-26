@@ -18,6 +18,7 @@ import { MatIconModule } from '@angular/material/icon';
 import { MatMenuModule } from '@angular/material/menu';
 import { MatTooltipModule } from '@angular/material/tooltip';
 import { firstValueFrom } from 'rxjs';
+import { AutoBackup } from './auto-backup';
 import { OVERHANG } from './texture';
 import { DiaryThemes } from './themes';
 import { DiarySound } from './diary-sound';
@@ -122,6 +123,7 @@ interface Writing {
 })
 export class DiaryBook {
   protected readonly store = inject(DiaryStore);
+  protected readonly autoBackup = inject(AutoBackup);
   protected readonly sound = inject(DiarySound);
   protected readonly themes = inject(DiaryThemes);
   private readonly dialog = inject(MatDialog);
@@ -274,6 +276,9 @@ export class DiaryBook {
   private quiet?: ReturnType<typeof setTimeout>;
   private stylus = false;
 
+  protected readonly autoBackupStopped = computed(() =>
+    ['paused', 'failed'].includes(this.autoBackup.state()),
+  );
   protected readonly notice = signal('');
   private noticeTimer?: ReturnType<typeof setTimeout>;
   private resolution = 1;
@@ -301,6 +306,12 @@ export class DiaryBook {
   private readonly restyle = effect(() => {
     this.themes.current();
     untracked(() => this.fit());
+  });
+
+  /** Tells when automatic backups stop while the diary is in use. */
+  private readonly watchAutoBackup = effect(() => {
+    this.autoBackupStopped();
+    untracked(() => this.reportAutoBackup());
   });
 
   private start() {
@@ -436,7 +447,8 @@ export class DiaryBook {
     this.opening = true;
     try {
       const { LockDialog } = await import('./lock-dialog');
-      const dialog = this.dialog.open(LockDialog, { restoreFocus: false });
+      const data = await this.store.lockState();
+      const dialog = this.dialog.open(LockDialog, { data, restoreFocus: false });
       const answer = await firstValueFrom(dialog.afterClosed());
       if (answer === 'restore') {
         const restored = await this.askForBackup();
@@ -445,6 +457,7 @@ export class DiaryBook {
       } else if (!answer) return false;
       await this.loadEntries();
       this.touched();
+      void this.resumeAutoBackup();
       this.sound.clasp();
       await new Promise((resolve) => setTimeout(resolve, CLASP_SECONDS * 1000));
       return true;
@@ -470,7 +483,7 @@ export class DiaryBook {
 
   protected async backUp() {
     if (!(await this.unlock())) return;
-    const backup = await this.store.backup();
+    const backup = await this.store.backup().catch(() => null);
     if (backup) {
       const url = URL.createObjectURL(
         new Blob([JSON.stringify(backup)], { type: 'application/json' }),
@@ -488,10 +501,27 @@ export class DiaryBook {
     this.lockIfClosed();
   }
 
+  protected async setUpAutoBackup() {
+    if (!(await this.unlock())) return;
+    const { AutoBackupDialog } = await import('./auto-backup-dialog');
+    const dialog = this.dialog.open(AutoBackupDialog, { restoreFocus: false });
+    dialog.afterClosed().subscribe(() => this.lockIfClosed());
+  }
+
+  private async resumeAutoBackup() {
+    await this.autoBackup.resume();
+    this.reportAutoBackup();
+  }
+
+  private reportAutoBackup() {
+    if (!this.autoBackupStopped()) return;
+    this.notify('Automatic backup has stopped. Open the menu to see why.');
+  }
+
   protected async restore() {
     if (this.turning() || this.sealing || this.opening) return;
     // Without a diary here there is nothing to unlock: the backup brings its own lock.
-    const fresh = this.store.locked() && this.store.lockState() !== 'set';
+    const fresh = this.store.locked() && (await this.store.lockState()) !== 'set';
     if (!fresh && !(await this.unlock())) return;
     this.finishWriting();
     const restored = await this.askForBackup();
@@ -508,7 +538,9 @@ export class DiaryBook {
 
   private async askForBackup(): Promise<Restored | undefined> {
     const { RestoreDialog } = await import('./restore-dialog');
-    return firstValueFrom(this.dialog.open(RestoreDialog, { restoreFocus: false }).afterClosed());
+    const data = await this.store.lockState();
+    const dialog = this.dialog.open(RestoreDialog, { data, restoreFocus: false });
+    return firstValueFrom(dialog.afterClosed());
   }
 
   private reportRestored({ days, unreadable }: Restored) {
@@ -545,6 +577,7 @@ export class DiaryBook {
     this.paper()?.nativeElement.blur();
     try {
       // If saving fails the diary stays unlocked, because locking would lose the text.
+      await this.autoBackup.beforeLock();
       if (!(await this.store.flush())) return;
       this.store.lock();
       this.pending.clear();
