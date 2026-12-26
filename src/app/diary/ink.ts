@@ -3,6 +3,9 @@ import type { Glyph } from './layout';
 const NIB_ANGLE = Math.PI / 4;
 const FALLBACK_FONT = '"Segoe Print", "Bradley Hand", "Nirmala UI", "Noto Sans", cursive';
 
+/** The diary's own hand stands more upright than its owner's. */
+const REPLY_SLANT = 0.24;
+
 /** A character placed on the page, as the exact path the pen follows. */
 export interface Trace {
   strokes: { points: number[]; lengths: number[]; length: number }[];
@@ -27,11 +30,12 @@ function drift(x: number, y: number, seed: number): [number, number] {
 
 export function traceOf(glyph: Glyph, seed: number): Trace {
   const trace: Trace = { strokes: [], length: 0 };
+  const slant = glyph.reply ? REPLY_SLANT * glyph.scale : 0;
   for (const source of glyph.shape?.strokes ?? []) {
     const points: number[] = [];
     const lengths = [0];
     for (let i = 0; i < source.length; i += 2) {
-      const x = glyph.x + source[i] * glyph.scale;
+      const x = glyph.x + source[i] * glyph.scale - source[i + 1] * slant;
       const y = glyph.y - source[i + 1] * glyph.scale;
       // Drift follows the line of writing, not the height within a letter.
       const [dx, dy] = drift(x, glyph.y, seed);

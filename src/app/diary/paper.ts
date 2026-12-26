@@ -8,7 +8,7 @@ import {
   PAGE_W,
   TEXT_LEFT,
 } from './layout';
-import { dabsOf, drawDabs } from './sketch';
+import { dabsOf, drawDabs, Sketch } from './sketch';
 import { addGrain, COVER_H, COVER_W, createCanvas, OVERHANG, random } from './texture';
 import { Theme, THEMES } from './themes';
 
@@ -131,6 +131,8 @@ export function renderCover(theme: Theme, resolution: number): HTMLCanvasElement
   return element;
 }
 
+const REPLY_INK = 3;
+
 export class PagePainter {
   private readonly blanks = new Map<string, HTMLCanvasElement>();
   private resolution = 1;
@@ -144,8 +146,9 @@ export class PagePainter {
     this.blanks.clear();
   }
 
-  get ink() {
-    return this.theme.inks[0].colour;
+  /** The colour of the owner's writing, or of the diary's replies. */
+  inkFor(reply = false) {
+    return this.inkColour(reply ? REPLY_INK : 0);
   }
 
   private cached(id: string, create: () => HTMLCanvasElement): HTMLCanvasElement {
@@ -194,6 +197,7 @@ export class PagePainter {
     side: Side,
     layout?: EntryLayout,
     pending?: ReadonlySet<number>,
+    undrawn?: ReadonlySet<Sketch>,
   ) {
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
@@ -201,14 +205,16 @@ export class PagePainter {
     ctx.drawImage(this.blank(face.kind === 'endpaper' ? 'endpaper' : 'paper', side), 0, 0);
     ctx.scale(this.resolution, this.resolution);
     if (face.kind !== 'page' || !layout) return;
-    drawInk(
-      ctx,
-      layout.glyphs.filter((glyph) => glyph.page === face.page && !pending?.has(glyph.key)),
-      seedOf(face.date, face.page),
-      this.ink,
+    const written = layout.glyphs.filter(
+      (glyph) => glyph.page === face.page && !pending?.has(glyph.key),
     );
+    for (const reply of [false, true]) {
+      const glyphs = written.filter((glyph) => !!glyph.reply === reply);
+      drawInk(ctx, glyphs, seedOf(face.date, face.page), this.inkFor(reply));
+    }
     for (const sketch of layout.sketches) {
-      if (sketch.page === face.page) drawDabs(ctx, dabsOf(sketch), this.inkColour(sketch.ink));
+      if (sketch.page === face.page && !undrawn?.has(sketch))
+        drawDabs(ctx, dabsOf(sketch), this.inkColour(sketch.ink));
     }
   }
 
@@ -225,9 +231,10 @@ export class PagePainter {
     side: Side,
     layout?: EntryLayout,
     pending?: ReadonlySet<number>,
+    undrawn?: ReadonlySet<Sketch>,
   ): HTMLCanvasElement {
     const [element, ctx] = createCanvas(PAGE_W * this.resolution, PAGE_H * this.resolution);
-    this.paint(ctx, face, side, layout, pending);
+    this.paint(ctx, face, side, layout, pending, undrawn);
     return element;
   }
 }

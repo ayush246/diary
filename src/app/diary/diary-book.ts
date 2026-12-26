@@ -19,6 +19,9 @@ import { MatMenuModule } from '@angular/material/menu';
 import { MatTooltipModule } from '@angular/material/tooltip';
 import { firstValueFrom } from 'rxjs';
 import { AutoBackup } from './auto-backup';
+import type { DiscardAnswer, DiscardChoices } from './discard-dialog';
+import { Companion, CompanionError, PREFERRED_MODEL, Trouble } from './companion';
+import { REPLY_MARK } from './hand';
 import { OVERHANG } from './texture';
 import { DiaryThemes } from './themes';
 import { DiarySound } from './diary-sound';
@@ -45,8 +48,10 @@ import {
   PAGE_H,
   PAGE_W,
   revise,
+  withoutPage,
 } from './layout';
-import { drawDabs, NIBS, Sketch, StrokeBuilder, touches } from './sketch';
+import type { PictureKind } from './illustrate';
+import { dabsOf, drawDabs, NIBS, Sketch, StrokeBuilder, touches } from './sketch';
 import { drawTurn, Leaf, TURN_MARGIN } from './page-turn';
 import { Face, PagePainter, Side } from './paper';
 
@@ -89,7 +94,32 @@ interface Change {
 
 const hasContent = (entry: EntryLayout) => !!entry.text || entry.sketches.length > 0;
 
+const TROUBLE: Record<Trouble, string> = {
+  offline: 'The diary can’t write back, because Ollama isn’t running. Start it and ask again.',
+  empty: `The diary needs a local model to write back. Get one with: ollama pull ${PREFERRED_MODEL}`,
+  blind: `The diary needs a local model that can see pictures. Get one with: ollama pull ${PREFERRED_MODEL}`,
+  failed: 'The diary couldn’t find the words. Try asking again.',
+};
+/** The diary writes back unhurriedly, however much it has to say. */
+const REPLY_HURRY = 3;
+
 const ERASER_RADIUS = 9;
+
+/** A picture the diary is drawing. It is saved already, but only shown as far as the pen got. */
+interface Plot {
+  page: number;
+  side: Side;
+  queue: Sketch[];
+  undrawn: Set<Sketch>;
+  /** Index of the last point of the first stroke in the queue that is on the paper. */
+  point: number;
+  down: boolean;
+  speed: number;
+  /** Set when the page was painted afresh, without the stroke in progress. */
+  lost: boolean;
+}
+
+const PICTURE_SECONDS = 16;
 
 interface Writing {
   glyph: Glyph;
@@ -123,6 +153,7 @@ interface Writing {
 })
 export class DiaryBook {
   protected readonly store = inject(DiaryStore);
+  protected readonly companion = inject(Companion);
   protected readonly autoBackup = inject(AutoBackup);
   protected readonly sound = inject(DiarySound);
   protected readonly themes = inject(DiaryThemes);
@@ -271,6 +302,12 @@ export class DiaryBook {
   protected readonly undoable = signal<Change[]>([]);
   protected readonly redoable = signal<Change[]>([]);
   private drawn: Drawing | null = null;
+  private plot: Plot | null = null;
+  /** Ends the show of a page being destroyed. */
+  private lettingGo?: AbortController;
+  /** The last drawing of each day that the diary has replied to. */
+  private readonly seen = new Map<string, Sketch>();
+  protected readonly plotting = signal(false);
   private drawnUnder?: HTMLCanvasElement;
   private drawFrame = 0;
   private quiet?: ReturnType<typeof setTimeout>;
@@ -363,10 +400,10 @@ export class DiaryBook {
     )!;
   }
 
-  private inkFor(face: Face | undefined): [EntryLayout?, Set<number>?] {
+  private inkFor(face: Face | undefined): [EntryLayout?, Set<number>?, Set<Sketch>?] {
     if (face?.kind !== 'page') return [];
     const entry = this.entries().find(({ date }) => date === face.date);
-    return [entry, face.date === this.activeDate() ? this.pending : undefined];
+    return [entry, face.date === this.activeDate() ? this.pending : undefined, this.plot?.undrawn];
   }
 
   private paintSpread(left = this.spread() * 2 - 1, right = this.spread() * 2) {
@@ -374,6 +411,7 @@ export class DiaryBook {
     this.painter.paint(this.context('left'), faces[left], 'left', ...this.inkFor(faces[left]));
     this.painter.paint(this.context('right'), faces[right], 'right', ...this.inkFor(faces[right]));
     if (this.current) this.current.under = undefined;
+    if (this.plot) this.plot.lost = true;
     this.drawCurrent();
   }
 
@@ -401,7 +439,8 @@ export class DiaryBook {
       image.getContext('2d')!.drawImage(ctx.canvas, -x, -y);
       now.under = { image, x, y };
     }
-    drawPartial(ctx, now.glyph, now.trace, now.stroke, now.distance, this.painter.ink);
+    const colour = this.painter.inkFor(now.glyph.reply);
+    drawPartial(ctx, now.glyph, now.trace, now.stroke, now.distance, colour);
   }
 
   private pageContext(glyph: Glyph) {
@@ -458,6 +497,7 @@ export class DiaryBook {
       await this.loadEntries();
       this.touched();
       void this.resumeAutoBackup();
+      void this.companion.warmUp();
       this.sound.clasp();
       await new Promise((resolve) => setTimeout(resolve, CLASP_SECONDS * 1000));
       return true;
@@ -552,10 +592,12 @@ export class DiaryBook {
     );
   }
 
-  private notify(message: string) {
+  private notify(message: string, duration = 7000) {
     this.notice.set(message);
     clearTimeout(this.noticeTimer);
-    this.noticeTimer = setTimeout(() => this.notice.set(''), 7000);
+    if (duration < Infinity) {
+      this.noticeTimer = setTimeout(() => this.notice.set(''), duration);
+    }
   }
 
   private lockIfClosed() {
@@ -573,6 +615,9 @@ export class DiaryBook {
   /** Once the cover is shut: saves what is left, then forgets the key and everything readable. */
   private async seal() {
     if (this.sealing || this.store.locked()) return;
+    this.companion.cancel();
+    this.lettingGo?.abort();
+    this.seen.clear();
     this.sealing = true;
     this.paper()?.nativeElement.blur();
     try {
@@ -646,6 +691,7 @@ export class DiaryBook {
   }
 
   private finishWriting() {
+    this.finishPicture();
     if (!this.pending.size && !this.current) return;
     this.pending.clear();
     this.current = null;
@@ -741,6 +787,7 @@ export class DiaryBook {
 
   private activate(date: string, offset?: number) {
     if (date !== this.activeDate()) {
+      this.companion.cancel();
       this.finishWriting();
       const left = this.activeDate();
       // A day opened from the calendar and left empty never happened.
@@ -783,6 +830,7 @@ export class DiaryBook {
     const paper = this.paper()!.nativeElement;
     const before = this.active();
     if (!before || this.store.locked() || before.text === paper.value) return;
+    this.finishPicture();
     this.sound.wake();
     this.follow = true;
     this.goalX = null;
@@ -819,8 +867,214 @@ export class DiaryBook {
     this.run();
   }
 
+  // ---- Writing back ----
+
+  /** Asks the diary to reply under what has been written, or takes the question back. */
+  protected async askDiary(aboutDrawing = false) {
+    if (this.companion.thinking()) {
+      this.companion.cancel();
+      this.notice.set('');
+      return;
+    }
+    if (!this.spread()) await this.open();
+    const entry = this.active();
+    if (!entry || !this.spread() || this.turnTarget === 0 || this.store.locked()) return;
+    const asked = entry.text;
+    const { ownDrawings, picturesOf } = await import('./look');
+    const drawing = ownDrawings(entry.sketches).at(-1);
+    const fresh = !!drawing && this.seen.get(entry.date) !== drawing;
+    if (aboutDrawing && !drawing) {
+      return this.notify('Draw something first, and the diary will take a look.');
+    }
+    const answered = asked.trimEnd().split('\n').at(-1)!.startsWith(REPLY_MARK);
+    if (answered && !fresh && !aboutDrawing) {
+      return this.notify('Write something first, and the diary will answer.');
+    }
+    // A drawing is looked at once, unless the question is about it.
+    const images = fresh || aboutDrawing ? picturesOf(entry.sketches) : [];
+    this.stopDrawing();
+    this.focusPaper();
+    const message = images.length ? 'The diary is looking…' : 'The diary is thinking…';
+    const reply = await this.consult(message, () =>
+      this.companion.reply(this.entries(), entry.date, images),
+    );
+    if (!reply) return;
+    if (images.length) this.seen.set(entry.date, drawing!);
+    this.insertReply(asked, reply);
+  }
+
+  /** Waits for the model, telling how it goes. Resolves to null when nothing should happen. */
+  private async consult<T>(message: string, work: () => Promise<T | null>): Promise<T | null> {
+    this.notify(message, Infinity);
+    const slow = setTimeout(
+      () => this.notify('The diary is waking up. The first time can take a minute…', Infinity),
+      8000,
+    );
+    try {
+      const result = await work();
+      this.notice.set('');
+      return this.spread() && this.turnTarget !== 0 ? result : null;
+    } catch (error) {
+      this.notify(TROUBLE[error instanceof CompanionError ? error.trouble : 'failed']);
+      return null;
+    } finally {
+      clearTimeout(slow);
+    }
+  }
+
+  private insertReply(asked: string, reply: string) {
+    const paper = this.paper()!.nativeElement;
+    const { value, selectionStart, selectionEnd } = paper;
+    // Anything written in the meantime ends up below the reply.
+    const at = value.startsWith(asked) ? asked.length : value.length;
+    const before = at && value[at - 1] !== '\n' ? '\n' : '';
+    const after = value[at] === '\n' ? '' : '\n';
+    const line = before + REPLY_MARK + reply + after;
+    const moved = (offset: number) => (offset < at ? offset : offset + line.length);
+    this.focusPaper();
+    paper.setSelectionRange(at, at);
+    // Deprecated, but the only way to change a text field that undo can take back.
+    if (!document.execCommand('insertText', false, line)) {
+      paper.setRangeText(line, at, at, 'end');
+      this.typed();
+    }
+    this.select(moved(selectionStart), moved(selectionEnd));
+  }
+
+  /** Has the diary draw what was written. */
+  protected async askForPicture(kind: PictureKind) {
+    if (this.companion.thinking()) return;
+    if (!this.spread()) await this.open();
+    const { date } = this.active() ?? {};
+    if (!date || !this.spread() || this.turnTarget === 0 || this.store.locked()) return;
+    const { compose, readPlan, request, STRIP_TOP, weekOf } = await import('./illustrate');
+    const days = kind === 'week' ? weekOf(this.entries(), date) : [];
+    if (kind === 'week' ? !days.length : !this.active()?.text.trim()) {
+      return this.notify('Write something first, and the diary will draw it.');
+    }
+    this.focusPaper();
+    const plan = await this.consult('The diary is picking up its pencils…', () =>
+      this.companion.ask(request(kind, this.entries(), date), readPlan),
+    );
+    const entry = this.active();
+    if (!plan || entry?.date !== date) return;
+
+    // A few doodles fit under a short entry. Anything else gets a page to itself.
+    const last = entry.rows.at(-1)!;
+    const under =
+      kind === 'sketch' &&
+      last.page === entry.pages - 1 &&
+      last.y < STRIP_TOP - 25 &&
+      !entry.sketches.some(({ page }) => page === last.page);
+    const page = under ? last.page : entry.pages;
+    const top = under ? STRIP_TOP : kind === 'sketch' ? 90 : 36;
+    await this.drawPicture(date, page, compose(kind, plan, page, top, days));
+  }
+
+  /** Puts a picture on a page and lets the pen draw it. */
+  private async drawPicture(date: string, page: number, picture: Sketch[]) {
+    this.stopFollowing();
+    const before = this.entries().find((entry) => entry.date === date)!.sketches;
+    const after = [...before, ...picture];
+    const length = (sketch: Sketch) =>
+      dabsOf(sketch).reduce(
+        (sum, dab, i, dabs) =>
+          i ? sum + Math.hypot(dab.x - dabs[i - 1].x, dab.y - dabs[i - 1].y) : 0,
+        0,
+      );
+    const total = picture.reduce((sum, sketch) => sum + length(sketch), 0);
+    const plot: Plot = {
+      page,
+      side: 'right',
+      queue: [...picture],
+      undrawn: new Set(picture),
+      point: 0,
+      down: false,
+      speed: Math.max(PEN_SPEED * 1.6, total / PICTURE_SECONDS),
+      lost: false,
+    };
+    this.plot = plot;
+    this.plotting.set(true);
+    this.setSketches(date, after);
+    this.undoable.update((changes) => [...changes.slice(-99), { date, page, before, after }]);
+    this.redoable.set([]);
+    const place = this.place(this.active()!, { page, x: 0, y: 0 });
+    plot.side = place.side;
+    if (this.turning() || place.spread !== this.spread()) await this.turnTo(place.spread);
+    while (this.turning()) await new Promise((resolve) => setTimeout(resolve, 50));
+    if (this.plot !== plot) return;
+    if (this.spread() !== place.spread) return this.finishPicture();
+    this.side.set(place.side);
+    this.paintSpread();
+    if (document.hidden || matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      return this.finishPicture();
+    }
+    let last = 0;
+    const step = (time: number) => {
+      if (this.plot !== plot) return;
+      const seconds = last ? Math.min(0.05, (time - last) / 1000) : 1 / 60;
+      last = time;
+      if (this.plotOn(plot, seconds)) requestAnimationFrame(step);
+      else this.finishPicture();
+    };
+    requestAnimationFrame(step);
+  }
+
+  /** Draws on for a moment. Returns false once the picture is finished. */
+  private plotOn(plot: Plot, seconds: number): boolean {
+    const shift = plot.side === 'right' ? PAGE_W : 0;
+    const ctx = this.context(plot.side);
+    let time = seconds;
+    let inked = 0;
+    while (time > 1e-5 && plot.queue.length) {
+      const sketch = plot.queue[0];
+      const dabs = dabsOf(sketch);
+      if (!plot.down) {
+        time = this.travel({ x: dabs[0].x + shift, y: dabs[0].y }, time, plot.speed / PEN_SPEED);
+        if (time <= 0) break;
+        plot.down = true;
+        plot.point = 0;
+        this.penLift = 0;
+      }
+      const from = plot.lost ? 0 : plot.point;
+      while (time > 0 && plot.point < dabs.length - 1) {
+        const [a, b] = [dabs[plot.point], dabs[++plot.point]];
+        const stretch = Math.hypot(b.x - a.x, b.y - a.y);
+        time -= stretch / plot.speed;
+        inked += stretch;
+      }
+      const done = plot.point >= dabs.length - 1;
+      const { x, y } = dabs[plot.point];
+      this.penAt = { x: x + shift, y };
+      drawDabs(ctx, dabs.slice(from, plot.point + 1), this.painter.inkColour(sketch.ink));
+      plot.lost = false;
+      if (done) {
+        plot.undrawn.delete(sketch);
+        plot.queue.shift();
+        plot.down = false;
+      }
+    }
+    this.sound.scribble(inked / seconds);
+    this.placePen();
+    return plot.queue.length > 0;
+  }
+
+  /** Shows whatever is left of the picture at once. */
+  private finishPicture() {
+    if (!this.plot) return;
+    this.plot = null;
+    this.plotting.set(false);
+    this.sound.scribble(0);
+    if (!this.turning()) this.paintSpread();
+  }
+
   protected paperKey(event: KeyboardEvent) {
     if (event.isComposing) return;
+    if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+      event.preventDefault();
+      if (!event.repeat && !this.companion.thinking()) void this.askDiary();
+      return;
+    }
     if (event.key === 'PageUp' || event.key === 'PageDown') {
       event.preventDefault();
       if (event.key === 'PageUp') this.previous();
@@ -882,6 +1136,138 @@ export class DiaryBook {
       this.stopDrawing();
       this.focusPaper();
     }
+  }
+
+  // ---- Letting go ----
+
+  /** Destroys a page or a whole day, for good. */
+  protected async discard() {
+    if (!this.spread() || this.turning() || this.store.locked()) {
+      return this.notify('Open the diary at the page you want to let go of.');
+    }
+    this.stopFollowing();
+    const caret = this.caretInView();
+    const sides = (['left', 'right'] as Side[])
+      .filter((side) => !this.single() || side === this.side())
+      .sort((a, b) => Number(b === caret?.side) - Number(a === caret?.side));
+    const options: { side: Side; date: string; page: number; whole: boolean; label: string }[] = [];
+    for (const side of sides) {
+      const face = this.faces()[this.spread() * 2 - (side === 'left' ? 1 : 0)];
+      if (face?.kind !== 'page') continue;
+      const { date, page } = face;
+      const entry = this.entries().find((one) => one.date === date)!;
+      const day = headingFor(date);
+      const used =
+        entry.sketches.some((sketch) => sketch.page === page) ||
+        entry.glyphs.some((glyph) => glyph.key >= 0 && glyph.page === page && glyph.cluster.trim());
+      const several = entry.pages > 1;
+      if (used) {
+        const label = several ? `Page ${page + 1} of ${day}` : day;
+        options.push({ side, date, page, whole: !several, label });
+      }
+      if (several && hasContent(entry) && !options.some((one) => one.whole && one.date === date)) {
+        const label = `All ${entry.pages} pages of ${day}`;
+        options.push({ side, date, page, whole: true, label });
+      }
+    }
+    if (!options.length) return this.notify('There is nothing on this page to let go of.');
+
+    const { DiscardDialog } = await import('./discard-dialog');
+    const data: DiscardChoices = {
+      labels: options.map(({ label }) => label),
+      backups: this.autoBackup.state() !== 'off',
+    };
+    const dialog = this.dialog.open(DiscardDialog, { data, restoreFocus: false });
+    const answer: DiscardAnswer | undefined = await firstValueFrom(dialog.afterClosed());
+    if (!answer || this.store.locked() || !this.spread() || this.turning()) return;
+    const { side, date, page, whole } = options[answer.choice];
+    const entry = this.entries().find((one) => one.date === date);
+    if (!entry) return;
+    const { letGo } = await import('./discard');
+    this.companion.cancel();
+    this.finishWriting();
+
+    const faces = this.faces();
+    const start = this.starts().get(date)!;
+    const pages = whole ? Array.from({ length: entry.pages }, (_, i) => i) : [page];
+    const image = this.stackOf(
+      pages
+        .sort((a, b) => Number(a === page) - Number(b === page))
+        .slice(-4)
+        .map((one) =>
+          this.painter.render(faces[start + one], side, ...this.inkFor(faces[start + one])),
+        ),
+    );
+    const canvas = (side === 'left' ? this.leftCanvas() : this.rightCanvas())!.nativeElement;
+    const { x, y, width, height } = canvas.getBoundingClientRect();
+    await this.remove(entry, whole ? { text: '', sketches: [] } : withoutPage(entry, page));
+
+    const show = (this.lettingGo = new AbortController());
+    const [gone] = await Promise.all([
+      this.forget(date, answer.purge),
+      letGo(answer.way, { image, x, y, width, height }, this.sound, show.signal),
+    ]);
+    if (this.store.locked()) return;
+    this.notify(
+      gone
+        ? 'It’s gone.'
+        : 'It’s gone from the diary, but could not be removed from every automatic backup.',
+    );
+  }
+
+  /** Pages lying on top of each other, the last one uppermost. */
+  private stackOf(pages: HTMLCanvasElement[]): HTMLCanvasElement {
+    if (pages.length === 1) return pages[0];
+    const stack = document.createElement('canvas');
+    stack.width = pages[0].width;
+    stack.height = pages[0].height;
+    const ctx = stack.getContext('2d')!;
+    pages.forEach((page, i) => {
+      const below = pages.length - 1 - i;
+      ctx.setTransform(1, 0, 0, 1, stack.width / 2, stack.height / 2);
+      ctx.rotate(below * 0.012 * (below % 2 ? 1 : -1));
+      ctx.scale(0.985, 0.985);
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.35)';
+      ctx.shadowBlur = 8;
+      ctx.drawImage(page, -stack.width / 2, -stack.height / 2);
+    });
+    return stack;
+  }
+
+  /** Takes content out of the book, along with every way of undoing that. */
+  private async remove(entry: EntryLayout, left: { text: string; sketches: Sketch[] }) {
+    const { date } = entry;
+    const after = layOut(date, left.text, measureFallback, left.sketches);
+    const kept = (changes: Change[]) => changes.filter((change) => change.date !== date);
+    this.undoable.update(kept);
+    this.redoable.update(kept);
+    this.seen.delete(date);
+    this.drawnUnder = undefined;
+    this.saveEntry(after);
+    const stays = hasContent(after) || date === this.today();
+    this.entries.update((entries) =>
+      stays
+        ? entries.map((one) => (one === entry ? after : one))
+        : entries.filter((one) => one !== entry),
+    );
+    this.activeDate.set('');
+    this.selection.set([0, 0]);
+    this.session.update((session) => session + 1);
+    if (this.spread() > this.lastSpread()) this.spread.set(this.lastSpread());
+    // The new text field has to exist before it can be given a day.
+    await new Promise<void>((resolve) =>
+      afterNextRender(() => resolve(), { injector: this.injector }),
+    );
+    if (this.store.locked()) return;
+    if (!this.activeDate()) this.activate(stays ? date : this.today());
+    if (!this.turning()) this.paintSpread();
+  }
+
+  /** Resolves to whether nothing of what was removed is left, as far as was asked. */
+  private async forget(date: string, purge: boolean): Promise<boolean> {
+    if (!(await this.store.flush())) return false;
+    if (!purge) return true;
+    return this.autoBackup.purge(date).catch(() => false);
   }
 
   // ---- Pointer ----
@@ -949,6 +1335,7 @@ export class DiaryBook {
     }
     if (!this.spread()) await this.open();
     if (!this.spread() || this.turning()) return;
+    this.companion.cancel();
     this.stopFollowing();
     this.paper()!.nativeElement.blur();
     this.drawing.set(true);
@@ -1165,13 +1552,14 @@ export class DiaryBook {
   // ---- The pen ----
 
   private run() {
-    if (this.frame || !this.ready() || this.drawing()) return;
+    if (this.frame || !this.ready() || this.drawing() || this.plot) return;
     this.lastTime = 0;
     this.frame = requestAnimationFrame((time) => this.tick(time));
   }
 
   private tick(time: number) {
     this.frame = 0;
+    if (this.plot) return;
     const seconds = this.lastTime ? Math.min(0.05, (time - this.lastTime) / 1000) : 1 / 60;
     this.lastTime = time;
     const busy = !this.turning() && this.advance(seconds);
@@ -1185,7 +1573,12 @@ export class DiaryBook {
     const entry = this.active();
     if (!entry || !this.spread()) return false;
     // A writer with more to put down writes faster.
-    const hurry = Math.min(16, 1 + Math.max(0, this.pending.size - 2) * 0.13);
+    let own = 0;
+    for (const key of this.pending) if (!entry.byKey.get(key)?.reply) own++;
+    const hurry = Math.min(
+      16,
+      Math.max(own < this.pending.size ? REPLY_HURRY : 1, 1 + Math.max(0, own - 2) * 0.13),
+    );
     let time = seconds;
     let inked = 0;
 

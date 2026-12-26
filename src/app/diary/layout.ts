@@ -1,4 +1,4 @@
-import { clustersOf, Shape, shapeOf } from './hand';
+import { clustersOf, REPLY_MARK, Shape, shapeOf } from './hand';
 import type { Sketch } from './sketch';
 
 /** Page geometry, in the book's own units. The whole book is scaled to fit the window. */
@@ -27,6 +27,8 @@ export interface Glyph {
   width: number;
   scale: number;
   shape: Shape | null;
+  /** Written by the diary itself, in its own ink and hand. */
+  reply?: boolean;
 }
 
 export interface Row {
@@ -44,6 +46,32 @@ export interface EntryLayout {
   rows: Row[];
   sketches: Sketch[];
   pages: number;
+}
+
+/** What stays of a day when one of its pages is torn out. */
+export function withoutPage(
+  entry: EntryLayout,
+  page: number,
+): { text: string; sketches: Sketch[] } {
+  const gone = entry.glyphs.filter((glyph) => glyph.key >= 0 && glyph.page === page);
+  let text = entry.text;
+  if (gone.length) {
+    const last = gone[gone.length - 1];
+    const end = last.key + last.cluster.length;
+    let before = text.slice(0, gone[0].key);
+    let after = text.slice(end);
+    // The rest of a reply that began on the page is still the diary's.
+    const next = entry.byKey.get(end);
+    if (next?.reply && next.cluster !== REPLY_MARK && next.cluster !== '\n') {
+      after = REPLY_MARK + after;
+    }
+    if (before && after && !before.endsWith('\n')) before += '\n';
+    text = before + after;
+  }
+  const sketches = entry.sketches
+    .filter((sketch) => sketch.page !== page)
+    .map((sketch) => (sketch.page > page ? { ...sketch, page: sketch.page - 1 } : sketch));
+  return { text, sketches };
 }
 
 export interface CaretSpot {
@@ -103,7 +131,11 @@ export function layOut(
   };
 
   let offset = 0;
+  let reply = false;
+  let lineStart = true;
   for (const cluster of clustersOf(text)) {
+    if (lineStart) reply = cluster === REPLY_MARK;
+    lineStart = cluster === '\n';
     const shape = shapeOf(cluster);
     const width = (shape?.advance ?? measure(cluster)) * BODY_SCALE;
     const blank = /^\s$/.test(cluster);
@@ -133,6 +165,7 @@ export function layOut(
       width,
       scale: BODY_SCALE,
       shape,
+      reply,
     });
     x += width;
     offset += cluster.length;
@@ -259,7 +292,7 @@ export function revise(
     }
     kept++;
     const changedLine = old.page !== glyph.page || old.line !== glyph.line;
-    if (changedLine || old.x !== glyph.x) result.disturbed = true;
+    if (changedLine || old.x !== glyph.x || old.reply !== glyph.reply) result.disturbed = true;
     // A word that no longer fits is written again on the next line.
     if (changedLine && inPrefix) result.pending.add(key);
   }

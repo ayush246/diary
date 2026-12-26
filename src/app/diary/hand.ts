@@ -6,6 +6,9 @@ export interface Shape {
   strokes: number[][];
 }
 
+/** Starts every line that the diary wrote itself. A private character, so nobody types it. */
+export const REPLY_MARK = '\uE000';
+
 const ALIASES: Record<string, string> = {
   '\u2018': "'",
   '\u2019': "'",
@@ -27,7 +30,7 @@ export function shapeOf(cluster: string): Shape | null {
 }
 
 function build(cluster: string): Shape | null {
-  if (cluster === '\n') return { advance: 0, strokes: [] };
+  if (cluster === '\n' || cluster === REPLY_MARK) return { advance: 0, strokes: [] };
   if (cluster === '\t') return { advance: 1200, strokes: [] };
   if (cluster === '\u2026') {
     const dot = shapeOf('.')!;

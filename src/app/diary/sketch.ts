@@ -6,6 +6,8 @@ export interface Sketch {
   ink: number;
   /** Encoded points, see encodePath. */
   path: string;
+  /** Part of a picture the diary drew itself. */
+  byDiary?: true;
 }
 
 /** A place the nib passed, and how broad the line is there. */

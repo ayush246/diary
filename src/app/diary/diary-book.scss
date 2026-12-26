@@ -344,6 +344,21 @@
   gap: 4px;
 }
 
+/* On a phone the buttons move together, so that all of them stay in view. */
+@media (max-width: 460px) {
+  .group {
+    gap: 0;
+    max-width: 100%;
+  }
+
+  .group > [matIconButton] {
+    --mat-icon-button-touch-target-size: 34px;
+    flex: 0 1 40px;
+    min-width: 0;
+    padding-inline: 0;
+  }
+}
+
 /* Ink is shown on paper, because dark inks would vanish against the desk. */
 .swatch {
   display: grid;

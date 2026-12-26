@@ -31,7 +31,7 @@
             [style.height.px]="lineH"
           ></div>
         }
-        @if (focused() && !writing() && caretInView(); as caret) {
+        @if (focused() && !writing() && !plotting() && caretInView(); as caret) {
           <div class="caret" [style.left.px]="caret.x + 1" [style.top.px]="caret.y - 19"></div>
         }
       </div>
@@ -133,7 +133,13 @@
       <svg
         #pen
         class="pen"
-        [class.away]="drawing() ? !hovering() || turning() : !focused() || !caretInView()"
+        [class.away]="
+          plotting()
+            ? turning()
+            : drawing()
+              ? !hovering() || turning()
+              : !focused() || !caretInView()
+        "
         [class.erasing]="erasing()"
         [class.held]="drawing()"
         width="1"
@@ -248,6 +254,15 @@
         >
           <mat-icon>redo</mat-icon>
         </button>
+        <button
+          matIconButton
+          type="button"
+          [attr.aria-label]="companion.thinking() ? 'Stop looking' : 'Let the diary look'"
+          [matTooltip]="companion.thinking() ? 'Stop' : 'Let the diary look at your drawing'"
+          (click)="askDiary(true)"
+        >
+          <mat-icon>{{ companion.thinking() ? 'stop_circle' : 'visibility' }}</mat-icon>
+        </button>
       </div>
     }
     <div class="group">
@@ -274,6 +289,28 @@
         <mat-icon>draw</mat-icon>
       </button>
       @if (!drawing()) {
+        @if (companion.thinking()) {
+          <button
+            matIconButton
+            type="button"
+            aria-label="Stop the diary"
+            matTooltip="Stop"
+            (click)="askDiary()"
+          >
+            <mat-icon>stop_circle</mat-icon>
+          </button>
+        } @else {
+          <button
+            matIconButton
+            type="button"
+            aria-label="Ask the diary"
+            matTooltip="Ask the diary"
+            [matMenuTriggerFor]="ask"
+            [matMenuTriggerRestoreFocus]="false"
+          >
+            <mat-icon>history_edu</mat-icon>
+          </button>
+        }
         <button
           matIconButton
           type="button"
@@ -337,15 +374,41 @@
         <button
           matIconButton
           type="button"
-          aria-label="Backup options"
-          matTooltip="Backup"
+          aria-label="More options"
+          matTooltip="More"
           [matMenuTriggerFor]="more"
         >
           <mat-icon>more_vert</mat-icon>
         </button>
       }
     </div>
+    <mat-menu #ask="matMenu">
+      <button mat-menu-item type="button" (click)="askDiary()">
+        <mat-icon>history_edu</mat-icon>
+        <span>Write back (Ctrl+Enter)</span>
+      </button>
+      <button mat-menu-item type="button" (click)="askDiary(true)">
+        <mat-icon>visibility</mat-icon>
+        <span>Look at my drawing</span>
+      </button>
+      <button mat-menu-item type="button" (click)="askForPicture('sketch')">
+        <mat-icon>gesture</mat-icon>
+        <span>Draw this day</span>
+      </button>
+      <button mat-menu-item type="button" (click)="askForPicture('story')">
+        <mat-icon>grid_view</mat-icon>
+        <span>Make it a picture story</span>
+      </button>
+      <button mat-menu-item type="button" (click)="askForPicture('week')">
+        <mat-icon>calendar_view_week</mat-icon>
+        <span>My week in pictures</span>
+      </button>
+    </mat-menu>
     <mat-menu #more="matMenu">
+      <button mat-menu-item type="button" (click)="discard()">
+        <mat-icon>local_fire_department</mat-icon>
+        <span>Let go of a page</span>
+      </button>
       <button mat-menu-item type="button" (click)="setUpAutoBackup()">
         <mat-icon>{{ autoBackupStopped() ? 'sync_problem' : 'sync' }}</mat-icon>
         <span>{{

@@ -1,4 +1,5 @@
-import { caretAt, layOut, moveCaret, offsetAt, revise, TEXT_RIGHT } from './layout';
+import { REPLY_MARK } from './hand';
+import { caretAt, layOut, moveCaret, offsetAt, revise, TEXT_RIGHT, withoutPage } from './layout';
 
 const DATE = '2026-12-26';
 const words = (count: number) => Array.from({ length: count }, () => 'river').join(' ');
@@ -89,5 +90,40 @@ describe('revise', () => {
 
   it('does not write out a long paste', () => {
     expect(change('', words(400))).toEqual({ pending: new Set(), disturbed: true });
+  });
+});
+
+describe('tearing out a page', () => {
+  const lines = (from: number, to: number) =>
+    Array.from({ length: to - from }, (_, i) => `line ${from + i}`).join('\n');
+  const path = 'AAAA';
+
+  it('takes only what is on that page, and moves later pages up', () => {
+    const text = lines(0, 60);
+    const sketches = [0, 1, 2, 5].map((page) => ({ page, ink: 0, path }));
+    const entry = layOut('2026-12-01', text, undefined, sketches);
+    const on = (page: number) => entry.glyphs.filter((g) => g.key >= 0 && g.page === page);
+    const left = withoutPage(entry, 1);
+    const first = text.slice(0, on(1)[0].key);
+    expect(left.text).toBe(first + text.slice(on(2)[0].key));
+    expect(left.sketches.map(({ page }) => page)).toEqual([0, 1, 4]);
+    expect(withoutPage(entry, 0).text).toBe(text.slice(on(1)[0].key));
+  });
+
+  it('leaves the text alone when the page only has a drawing', () => {
+    const entry = layOut('2026-12-01', 'words', undefined, [{ page: 1, ink: 0, path }]);
+    expect(withoutPage(entry, 1)).toEqual({ text: 'words', sketches: [] });
+    expect(withoutPage(entry, 0).text).toBe('');
+  });
+
+  it('keeps apart what the page kept apart, and whose words are whose', () => {
+    const reply = REPLY_MARK + 'some words '.repeat(200).trim();
+    const entry = layOut('2026-12-01', `Mine\n${reply}\nMine again`);
+    expect(entry.pages).toBeGreaterThan(2);
+    const start = withoutPage(entry, 0).text;
+    expect(start.startsWith(REPLY_MARK)).toBe(true);
+    expect(start.endsWith('\nMine again')).toBe(true);
+    const middle = withoutPage(entry, 1).text.split('\n');
+    expect(middle.map((line) => line.startsWith(REPLY_MARK))).toEqual([false, true, true, false]);
   });
 });

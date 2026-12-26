@@ -9,6 +9,8 @@ export class DiarySound {
   private audio?: AudioContext;
   private master?: GainNode;
   private noise?: AudioBuffer;
+  /** Sounds that go on for a while, and may have to stop early. */
+  private lasting: GainNode[] = [];
   private scratch?: { gain: GainNode; tone: BiquadFilterNode };
 
   constructor() {
@@ -165,6 +167,139 @@ export class DiarySound {
       decay: 0.15,
       delay: seconds * 0.93,
     });
+  }
+
+  /** Paper tearing: many small fibres giving way. */
+  rip(seconds: number) {
+    this.last(seconds, { type: 'bandpass', frequency: 2600, to: 4200, level: 0.3 });
+    for (let at = 0; at < seconds; at += 0.012 + Math.random() * 0.03) {
+      const level = 0.06 + Math.random() * 0.2;
+      this.burst({
+        type: 'highpass',
+        frequency: 1800 + Math.random() * 2500,
+        level,
+        attack: 0.001,
+        decay: 0.01 + Math.random() * 0.02,
+        delay: at,
+      });
+    }
+  }
+
+  crumple(seconds: number) {
+    this.last(seconds, { type: 'bandpass', frequency: 1500, to: 900, level: 0.1 });
+    for (let i = 0; i < 34; i++) {
+      this.burst({
+        type: 'bandpass',
+        frequency: 1200 + Math.random() * 3800,
+        level: 0.08 + Math.random() ** 2 * 0.5,
+        attack: 0.001,
+        decay: 0.006 + Math.random() * 0.03,
+        delay: Math.random() ** 1.3 * seconds,
+      });
+    }
+  }
+
+  /** Something light flying off, and landing. */
+  toss(seconds: number) {
+    this.last(seconds * 0.7, { type: 'bandpass', frequency: 500, to: 1300, level: 0.07 });
+    const landing = { type: 'lowpass' as const, frequency: 600, attack: 0.002, decay: 0.07 };
+    this.burst({ ...landing, level: 0.35, delay: seconds });
+    this.burst({ ...landing, level: 0.14, delay: seconds + 0.16 });
+  }
+
+  fire(seconds: number) {
+    this.last(seconds, { type: 'lowpass', frequency: 260, to: 380, level: 0.5 });
+    this.last(seconds, { type: 'bandpass', frequency: 1100, to: 800, level: 0.05 });
+    this.last(seconds, { level: 1, crackle: true });
+  }
+
+  shred(seconds: number) {
+    this.last(seconds, { type: 'bandpass', frequency: 3200, to: 2800, level: 0.16 });
+    if (!this.audio || !this.master) return;
+    const now = this.audio.currentTime;
+    const motor = this.audio.createOscillator();
+    motor.type = 'sawtooth';
+    motor.frequency.setValueAtTime(40, now);
+    motor.frequency.exponentialRampToValueAtTime(104, now + 0.25);
+    motor.frequency.setValueAtTime(104, now + seconds);
+    motor.frequency.exponentialRampToValueAtTime(38, now + seconds + 0.4);
+    const dull = this.audio.createBiquadFilter();
+    dull.type = 'lowpass';
+    dull.frequency.value = 520;
+    motor.connect(dull).connect(this.swell(seconds + 0.4, 0.1));
+    motor.start(now);
+    motor.stop(now + seconds + 0.5);
+  }
+
+  /** Quickly fades whatever is still going on. */
+  hush() {
+    if (!this.audio) return;
+    const now = this.audio.currentTime;
+    for (const gain of this.lasting) {
+      gain.gain.cancelScheduledValues(now);
+      gain.gain.setTargetAtTime(0, now, 0.04);
+    }
+    this.lasting = [];
+  }
+
+  /** A volume that rises, stays, and falls again. */
+  private swell(seconds: number, level: number): GainNode {
+    const now = this.audio!.currentTime;
+    const gain = this.audio!.createGain();
+    gain.gain.setValueAtTime(0, now);
+    gain.gain.linearRampToValueAtTime(level, now + seconds * 0.12);
+    gain.gain.setValueAtTime(level, now + seconds * 0.8);
+    gain.gain.linearRampToValueAtTime(0, now + seconds);
+    gain.connect(this.master!);
+    this.lasting = [...this.lasting.slice(-11), gain];
+    return gain;
+  }
+
+  private last(
+    seconds: number,
+    options: {
+      level: number;
+      type?: BiquadFilterType;
+      frequency?: number;
+      to?: number;
+      crackle?: boolean;
+    },
+  ) {
+    if (!this.audio || !this.noise || !this.master) return;
+    const now = this.audio.currentTime;
+    const source = this.audio.createBufferSource();
+    const gain = this.swell(seconds, options.level);
+    if (options.crackle) {
+      source.buffer = this.crackling(this.audio, seconds);
+      source.connect(gain);
+    } else {
+      source.buffer = this.noise;
+      source.loop = true;
+      const filter = this.audio.createBiquadFilter();
+      filter.type = options.type!;
+      filter.Q.value = 0.7;
+      filter.frequency.setValueAtTime(options.frequency!, now);
+      filter.frequency.linearRampToValueAtTime(options.to!, now + seconds);
+      source.connect(filter).connect(gain);
+    }
+    source.start(now);
+    source.stop(now + seconds);
+  }
+
+  /** The snapping of a small fire. */
+  private crackling(audio: AudioContext, seconds: number): AudioBuffer {
+    const rate = audio.sampleRate;
+    const buffer = audio.createBuffer(1, Math.ceil(rate * seconds), rate);
+    const data = buffer.getChannelData(0);
+    for (let at = 0; at < data.length; at += Math.round(rate * -Math.log(Math.random()) * 0.045)) {
+      const level = 0.05 + Math.random() ** 4 * 0.55;
+      const length = Math.round(rate * (0.001 + Math.random() * 0.006));
+      for (let i = 0; i < length * 4 && at + i < data.length; i++) {
+        data[at + i] += (Math.random() * 2 - 1) * level * Math.exp(-i / length);
+      }
+      at++;
+    }
+    return buffer;
   }
 
   private burst(options: {

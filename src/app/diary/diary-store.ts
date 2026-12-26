@@ -224,6 +224,12 @@ export class DiaryStore {
     void this.flush();
   }
 
+  /** How a day is stored, if it still is. The diary must be unlocked. */
+  async recordOf(date: string): Promise<{ name: string; record?: string }> {
+    const name = await this.vault()!.nameOf(date);
+    return { name, record: await this.records.get<string>(SEALED + name) };
+  }
+
   /** Resolves to whether everything written so far is stored. */
   async flush(): Promise<boolean> {
     while (this.waiting.size) {

@@ -1,5 +1,5 @@
 import { computed, effect, inject, Injectable, signal, untracked } from '@angular/core';
-import type { Backup } from './backup';
+import { Backup, parseBackup } from './backup';
 import { dateKey, DiaryStore } from './diary-store';
 
 /** Only some browsers can write to a folder, and TypeScript does not know these parts of it. */
@@ -30,14 +30,16 @@ const SETTINGS = 'diary.autobackup';
 const DELAY = 2 * 60_000;
 const DAILY = 14;
 
+const isMine = (name: string, id: string) =>
+  /^diary-\d{4}-\d\d-\d\d-[0-9a-f]+\.json$/.test(name) && name.endsWith(`-${id}.json`);
+
 /**
  * Which backups are no longer needed. Kept are the latest ones, and the last of every month,
  * so that a mistake noticed late can still be undone. Files of anyone else are left alone.
  */
 export function outdated(names: string[], id: string): string[] {
   const mine = names
-    .filter((name) => /^diary-\d{4}-\d\d-\d\d-[0-9a-f]+\.json$/.test(name))
-    .filter((name) => name.endsWith(`-${id}.json`))
+    .filter((name) => isMine(name, id))
     .sort()
     .reverse();
   const month = (name: string) => name.slice(0, 'diary-0000-00'.length);
@@ -159,22 +161,59 @@ export class AutoBackup {
         return this.state.set('on');
       }
       const file = `diary-${dateKey(new Date())}-${id}.json`;
-      const handle = await folder.getFileHandle(file, { create: true });
-      // The file is replaced only when this is closed, so a crash can't leave half a backup.
-      const writable = await handle.createWritable();
-      try {
-        await writable.write(JSON.stringify(backup));
-        await writable.close();
-      } catch (error) {
-        await writable.abort().catch(() => {});
-        throw error;
-      }
+      await this.writeFile(folder, file, backup);
       await this.remember({ id, folder, file, time, print });
       this.state.set('on');
       await this.tidy(folder, id).catch(() => {});
     } catch {
       this.state.set('failed');
     }
+  }
+
+  private async writeFile(folder: Folder, file: string, backup: Backup): Promise<void> {
+    const handle = await folder.getFileHandle(file, { create: true });
+    // The file is replaced only when this is closed, so a crash can't leave half a backup.
+    const writable = await handle.createWritable();
+    try {
+      await writable.write(JSON.stringify(backup));
+      await writable.close();
+    } catch (error) {
+      await writable.abort().catch(() => {});
+      throw error;
+    }
+  }
+
+  /**
+   * Makes every backup hold a day only as it is stored now, or not at all if it is gone.
+   * Resolves to whether that worked for all of them.
+   */
+  async purge(date: string): Promise<boolean> {
+    const { name, record } = await this.store.recordOf(date);
+    const cleared = this.queue.then(() => this.clear(name, record).catch(() => false));
+    this.queue = cleared;
+    const done = await cleared;
+    await this.now();
+    return done && this.state() === 'on';
+  }
+
+  private async clear(name: string, record?: string): Promise<boolean> {
+    const { folder, id } = this.settings() ?? {};
+    if (!folder || !id) return false;
+    if ((await folder.queryPermission({ mode: 'readwrite' })) !== 'granted') return false;
+    const files: string[] = [];
+    for await (const file of folder.keys()) if (isMine(file, id)) files.push(file);
+    let all = true;
+    for (const file of files) {
+      const content = await (await (await folder.getFileHandle(file)).getFile()).text();
+      const backup = parseBackup(content);
+      if (!backup) all = false;
+      else if (Object.hasOwn(backup.entries, name) && backup.entries[name] !== record) {
+        if (record) backup.entries[name] = record;
+        else delete backup.entries[name];
+        await this.writeFile(folder, file, backup);
+      }
+    }
+    return all;
   }
 
   private async exists(folder: Folder, file: string): Promise<boolean> {
