@@ -1,0 +1,147 @@
+// The desk, pen, clasp and controls of each theme. The book itself is painted from
+// src/app/diary/themes.ts, under the same ids.
+
+$noise: "%3Csvg xmlns='http://www.w3.org/2000/svg' width='1600' height='900'%3E%3Cfilter id='g' x='0' y='0' width='100%25' height='100%25'%3E%3CfeTurbulence type='fractalNoise' ";
+$noise-end: "/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23g)'/%3E%3C/svg%3E";
+
+// Stretched noise: wood, cloth or stone, depending on the frequencies.
+@function texture($frequency, $colour, $contrast, $offset, $seed: 11) {
+  @return url("data:image/svg+xml,#{$noise}baseFrequency='#{$frequency}' numOctaves='5' seed='#{$seed}'/%3E%3CfeColorMatrix values='0 0 0 0 #{$colour} #{$contrast} 0 0 0 #{$offset}'#{$noise-end}");
+}
+
+:root {
+  --scheme: dark;
+  --surface: #191512;
+  --on-surface: #ece3d6;
+  --accent: #d9bc7a;
+  --on-accent: #2b2110;
+  --pen: #24332f;
+  --metal: #c79a4c;
+  --strap: #1f4036;
+  --ribbon: #8e2f2c;
+  --edge: #efe6d0;
+  --edge-line: #b9a883;
+  --shadow: 0 0 0;
+  --mark: rgb(214 168 60 / 0.3);
+  --desk: #38261b;
+  --desk-size: cover;
+  --desk-image:
+    radial-gradient(ellipse 75% 85% at 42% 36%, rgb(255 206 140 / 0.2), rgb(12 6 3 / 0.62) 100%),
+    #{texture('.0022 .085', '.1 0 0 0 0 .05 0 0 0 0 .025', '2.6', '-.95')};
+}
+
+:root[data-theme='midnight'] {
+  --surface: #141a2c;
+  --on-surface: #dfe5f5;
+  --accent: #b9c6ea;
+  --on-accent: #151d36;
+  --pen: #1a2140;
+  --metal: #a9b4cf;
+  --strap: #1a2446;
+  --ribbon: #7482b0;
+  --edge: #3a435f;
+  --edge-line: #171d31;
+  --mark: rgb(150 176 246 / 0.24);
+  --desk: #1b2029;
+  --desk-image:
+    radial-gradient(ellipse 70% 80% at 62% 26%, rgb(158 186 240 / 0.2), rgb(3 5 12 / 0.68) 100%),
+    #{texture('.0025 .06', '.02 0 0 0 0 .03 0 0 0 0 .05', '2.4', '-.85', 4)};
+}
+
+:root[data-theme='wildflower'] {
+  --scheme: light;
+  --surface: #fbf4ec;
+  --on-surface: #432b2a;
+  --accent: #96484f;
+  --on-accent: #fff6f0;
+  --pen: #6d2f3c;
+  --metal: #d3a183;
+  --strap: #9a5d61;
+  --ribbon: #6f7d4e;
+  --edge: #fbf5ea;
+  --edge-line: #d3bfa9;
+  --shadow: 72 40 28;
+  --mark: rgb(236 170 120 / 0.35);
+  --desk: #e6dccd;
+  --desk-size: cover, 100% 190px, cover;
+  // Whitewashed planks in morning light.
+  --desk-image:
+    radial-gradient(ellipse 80% 90% at 34% 26%, rgb(255 246 222 / 0.6), rgb(128 88 62 / 0.3) 100%),
+    linear-gradient(
+      rgb(92 64 44 / 0.5),
+      rgb(92 64 44 / 0.12) 2px,
+      rgb(255 255 255 / 0.3) 3px,
+      transparent 6px
+    ),
+    #{texture('.0024 .07', '.5 0 0 0 0 .39 0 0 0 0 .3', '1.9', '-.8', 8)};
+}
+
+:root[data-theme='field'] {
+  --surface: #1d2624;
+  --on-surface: #e5e8dc;
+  --accent: #e2b265;
+  --on-accent: #2c2008;
+  --pen: #2b2e33;
+  --metal: #b9bcc0;
+  --strap: #26292d;
+  --ribbon: #b5402b;
+  --edge: #f1eedf;
+  --edge-line: #bdb89f;
+  --mark: rgb(236 190 70 / 0.34);
+  --desk: #2d4f49;
+  --desk-size: cover, 160px 160px, 160px 160px, 32px 32px, 32px 32px;
+  // A cutting mat, ruled for measuring.
+  --desk-image:
+    radial-gradient(ellipse 80% 90% at 42% 34%, rgb(232 246 214 / 0.13), rgb(4 16 14 / 0.52) 100%),
+    linear-gradient(rgb(206 226 196 / 0.3) 1px, transparent 1px),
+    linear-gradient(90deg, rgb(206 226 196 / 0.3) 1px, transparent 1px),
+    linear-gradient(rgb(206 226 196 / 0.1) 1px, transparent 1px),
+    linear-gradient(90deg, rgb(206 226 196 / 0.1) 1px, transparent 1px);
+}
+
+:root[data-theme='indigo'] {
+  --scheme: light;
+  --surface: #f7f4ea;
+  --on-surface: #22304a;
+  --accent: #27497f;
+  --on-accent: #f7f4ea;
+  --pen: #7c2a1c;
+  --metal: #c9a25a;
+  --strap: #1c3358;
+  --ribbon: #c13d22;
+  --edge: #f6f3e8;
+  --edge-line: #c4bfab;
+  --shadow: 48 42 28;
+  --mark: rgb(120 164 220 / 0.32);
+  --desk: #cdbf9f;
+  --desk-size: cover, 7px 4px, 4px 9px, cover;
+  // Woven rush, lit from the left.
+  --desk-image:
+    linear-gradient(105deg, rgb(255 250 228 / 0.42), transparent 45%, rgb(70 54 24 / 0.36)),
+    repeating-linear-gradient(rgb(96 78 40 / 0.26) 0 1px, transparent 1px 4px),
+    repeating-linear-gradient(90deg, rgb(255 250 224 / 0.2) 0 1px, transparent 1px 4px),
+    #{texture('.003 .05', '.38 0 0 0 0 .3 0 0 0 0 .15', '1.7', '-.72', 21)};
+}
+
+// :root outranks the html rule that Angular Material's own colours are set on.
+:root {
+  color-scheme: var(--scheme);
+  --mat-sys-primary: var(--accent);
+  --mat-sys-on-primary: var(--on-accent);
+  --mat-sys-surface: var(--surface);
+  --mat-sys-surface-container: var(--surface);
+  --mat-sys-surface-variant: color-mix(in srgb, var(--on-surface) 12%, var(--surface));
+  --mat-sys-on-surface: var(--on-surface);
+  --mat-sys-on-surface-variant: color-mix(in srgb, var(--on-surface) 82%, var(--surface));
+}
+
+body {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  color: var(--mat-sys-on-surface);
+  font: var(--mat-sys-body-medium);
+  background-color: var(--desk);
+  background-image: var(--desk-image);
+  background-size: var(--desk-size);
+}

@@ -1,0 +1,1351 @@
+import {
+  afterNextRender,
+  ChangeDetectionStrategy,
+  Component,
+  computed,
+  DestroyRef,
+  effect,
+  ElementRef,
+  inject,
+  Injector,
+  signal,
+  untracked,
+  viewChild,
+} from '@angular/core';
+import { MatButtonModule } from '@angular/material/button';
+import { MatDialog } from '@angular/material/dialog';
+import { MatIconModule } from '@angular/material/icon';
+import { MatMenuModule } from '@angular/material/menu';
+import { MatTooltipModule } from '@angular/material/tooltip';
+import { firstValueFrom } from 'rxjs';
+import { OVERHANG } from './texture';
+import { DiaryThemes } from './themes';
+import { DiarySound } from './diary-sound';
+import { dateKey, DiaryStore, Restored } from './diary-store';
+import {
+  boundsOf,
+  drawPartial,
+  easeThrough,
+  measureFallback,
+  pointAt,
+  Trace,
+  traceOf,
+} from './ink';
+import {
+  caretAt,
+  CaretMove,
+  EntryLayout,
+  Glyph,
+  headingFor,
+  LINE_H,
+  layOut,
+  moveCaret,
+  offsetAt,
+  PAGE_H,
+  PAGE_W,
+  revise,
+} from './layout';
+import { drawDabs, NIBS, Sketch, StrokeBuilder, touches } from './sketch';
+import { drawTurn, Leaf, TURN_MARGIN } from './page-turn';
+import { Face, PagePainter, Side } from './paper';
+
+/** Pen speed in book units per second when it is not catching up with the typing. */
+const PEN_SPEED = 270;
+const AIR_SPEED = 900;
+const PAGE_SECONDS = 0.95;
+const COVER_SECONDS = 1.25;
+const CLASP_SECONDS = 0.35;
+/** An open diary locks itself after this long without being touched. */
+const IDLE_MINUTES = 5;
+
+interface PenPoint {
+  x: number;
+  y: number;
+}
+
+/** A stroke being drawn, or a rub with the eraser. */
+interface Drawing {
+  pointer: number;
+  date: string;
+  page: number;
+  side: Side;
+  box: DOMRect;
+  /** Missing while erasing. */
+  stroke?: StrokeBuilder;
+  before: Sketch[];
+  x: number;
+  y: number;
+  width: number;
+  time: number;
+}
+
+interface Change {
+  date: string;
+  page: number;
+  before: Sketch[];
+  after: Sketch[];
+}
+
+const hasContent = (entry: EntryLayout) => !!entry.text || entry.sketches.length > 0;
+
+const ERASER_RADIUS = 9;
+
+interface Writing {
+  glyph: Glyph;
+  trace: Trace;
+  stroke: number;
+  distance: number;
+  /** Whether the nib is on the paper. */
+  down: boolean;
+  /** The page as it was before this letter. */
+  under?: { image: HTMLCanvasElement; x: number; y: number };
+}
+
+@Component({
+  selector: 'app-diary-book',
+  imports: [MatButtonModule, MatIconModule, MatMenuModule, MatTooltipModule],
+  templateUrl: './diary-book.html',
+  styleUrl: './diary-book.scss',
+  changeDetection: ChangeDetectionStrategy.OnPush,
+  host: {
+    '[style.--board]': 'themes.current().board',
+    '[style.--paper]': 'themes.current().paper.base',
+    '[style.--ink]': 'themes.current().inks[0].colour',
+    '(window:resize)': 'fit()',
+    '(window:pagehide)': 'store.flush()',
+    '(window:beforeunload)': 'leaving($event)',
+    '(document:pointerdown)': 'touched()',
+    '(document:input)': 'touched()',
+    '(document:visibilitychange)': 'visibilityChanged()',
+    '(document:keydown)': 'documentKey($event)',
+  },
+})
+export class DiaryBook {
+  protected readonly store = inject(DiaryStore);
+  protected readonly sound = inject(DiarySound);
+  protected readonly themes = inject(DiaryThemes);
+  private readonly dialog = inject(MatDialog);
+  private readonly injector = inject(Injector);
+
+  protected readonly pageW = PAGE_W;
+  protected readonly pageH = PAGE_H;
+  protected readonly turnMargin = TURN_MARGIN;
+  protected readonly lineH = LINE_H;
+
+  private readonly leftCanvas = viewChild<ElementRef<HTMLCanvasElement>>('left');
+  private readonly rightCanvas = viewChild<ElementRef<HTMLCanvasElement>>('right');
+  private readonly coverCanvas = viewChild<ElementRef<HTMLCanvasElement>>('cover');
+  private readonly turnCanvas = viewChild<ElementRef<HTMLCanvasElement>>('turn');
+  private readonly paper = viewChild<ElementRef<HTMLTextAreaElement>>('paper');
+  private readonly pen = viewChild<ElementRef<SVGElement>>('pen');
+
+  /** The book is drawn in the browser only. */
+  protected readonly ready = signal(false);
+  protected readonly settled = signal(false);
+  protected readonly today = signal('');
+  private readonly entries = signal<EntryLayout[]>([]);
+  protected readonly activeDate = signal('');
+  protected readonly selection = signal<[number, number]>([0, 0]);
+  protected readonly focused = signal(false);
+
+  /** 0 is the closed book. Spread n shows faces 2n - 1 and 2n. */
+  protected readonly spread = signal(0);
+  protected readonly turning = signal(false);
+  /** Set while the cover is moving, so the book can slide into place alongside it. */
+  protected readonly closed = signal(true);
+  /** Set while the cover is in the air, and so on neither side of the book. */
+  protected readonly coverTurning = signal(false);
+  protected readonly overhang = OVERHANG;
+  protected readonly scale = signal(1);
+  /** On narrow windows only one page fits, and this is the one in view. */
+  protected readonly single = signal(false);
+  protected readonly side = signal<Side>('right');
+  private readonly visibleHeight = signal(0);
+  protected readonly writing = signal(false);
+
+  private readonly starts = computed(() => {
+    const starts = new Map<string, number>();
+    let face = 2;
+    for (const entry of this.entries()) {
+      starts.set(entry.date, face);
+      face += entry.pages;
+    }
+    return starts;
+  });
+
+  private readonly faces = computed<Face[]>(() => {
+    const faces: Face[] = [{ kind: 'cover' }, { kind: 'endpaper' }];
+    for (const { date, pages } of this.entries()) {
+      for (let page = 0; page < pages; page++) faces.push({ kind: 'page', date, page });
+    }
+    // There is always another empty page to turn to.
+    faces.push({ kind: 'blank' });
+    if (faces.length % 2 === 0) faces.push({ kind: 'blank' });
+    return faces;
+  });
+
+  protected readonly lastSpread = computed(() => (this.faces().length - 1) / 2);
+  private readonly active = computed(() =>
+    this.entries().find((entry) => entry.date === this.activeDate()),
+  );
+  protected readonly activeHeading = computed(() =>
+    this.activeDate() ? headingFor(this.activeDate()) : '',
+  );
+
+  private readonly caret = computed(() => {
+    const entry = this.active();
+    return entry ? this.place(entry, caretAt(entry, this.selection()[1])) : null;
+  });
+  protected readonly caretInView = computed(() => {
+    const caret = this.caret();
+    return caret && !this.turning() && caret.spread === this.spread() ? caret : null;
+  });
+
+  protected readonly highlights = computed(() => {
+    const entry = this.active();
+    const [from, to] = this.selection();
+    if (!entry || from === to || this.turning()) return [];
+    return entry.rows.flatMap((row) => {
+      const inside = row.stops.filter((stop) => stop.offset >= from && stop.offset <= to);
+      if (!inside.length || inside[0].offset === to) return [];
+      const start = this.place(entry, { page: row.page, x: inside[0].x, y: row.y });
+      if (start.spread !== this.spread()) return [];
+      return [
+        { x: start.x, y: row.y, width: Math.max(5, inside[inside.length - 1].x - inside[0].x) },
+      ];
+    });
+  });
+
+  protected readonly bookTransform = computed(() => {
+    const shift = this.closed()
+      ? -PAGE_W / 2
+      : this.single()
+        ? this.side() === 'right'
+          ? -PAGE_W / 2
+          : PAGE_W / 2
+        : 0;
+    const scale = this.scale();
+    let lift = 0;
+    // Keep the line being written above an on-screen keyboard.
+    const caret = this.caretInView();
+    const hidden = globalThis.innerHeight - this.visibleHeight();
+    if (caret && this.focused() && hidden > 120) {
+      const middle = globalThis.innerHeight / 2;
+      lift = Math.min(0, this.visibleHeight() * 0.6 - (middle + (caret.y - PAGE_H / 2) * scale));
+    }
+    return `translate(-50%, -50%) translate(${shift * scale}px, ${lift}px) scale(${scale})`;
+  });
+
+  protected readonly atStart = computed(() => this.closed() && !this.turning());
+  protected readonly atEnd = computed(
+    () => this.spread() >= this.lastSpread() && (!this.single() || this.side() === 'right'),
+  );
+
+  private readonly painter = new PagePainter();
+  private pending = new Set<number>();
+  private current: Writing | null = null;
+  private penAt: PenPoint = { x: PAGE_W * 1.5, y: PAGE_H * 0.7 };
+  private penLift = 1;
+  private frame = 0;
+  private lastTime = 0;
+  /** Whether the book should turn to wherever the pen is. Off while leafing through. */
+  private follow = false;
+  private goalX: number | null = null;
+  private dragging = false;
+  private turnTarget: number | null = null;
+  private opening = false;
+  private sealing = false;
+  private lastTouch = Date.now();
+  /** Changing this replaces the text field, and with it the browser's undo history. */
+  protected readonly session = signal(0);
+  protected readonly inks = computed(() => this.themes.current().inks);
+  protected readonly nibs = NIBS;
+  protected readonly drawing = signal(false);
+  protected readonly ink = signal(0);
+  protected readonly nib = signal(0);
+  protected readonly erasing = signal(false);
+  /** Whether the pen is held over the paper while drawing. */
+  protected readonly hovering = signal(false);
+  protected readonly undoable = signal<Change[]>([]);
+  protected readonly redoable = signal<Change[]>([]);
+  private drawn: Drawing | null = null;
+  private drawnUnder?: HTMLCanvasElement;
+  private drawFrame = 0;
+  private quiet?: ReturnType<typeof setTimeout>;
+  private stylus = false;
+
+  protected readonly notice = signal('');
+  private noticeTimer?: ReturnType<typeof setTimeout>;
+  private resolution = 1;
+
+  constructor() {
+    afterNextRender(() => {
+      this.start();
+      const viewport = window.visualViewport;
+      const measure = () => this.visibleHeight.set(viewport?.height ?? innerHeight);
+      measure();
+      viewport?.addEventListener('resize', measure);
+      const idle = setInterval(() => this.lockWhenIdle(), 10_000);
+      this.destroy.onDestroy(() => {
+        clearInterval(idle);
+        viewport?.removeEventListener('resize', measure);
+        cancelAnimationFrame(this.frame);
+        this.sound.scribble(0);
+        this.store.flush();
+      });
+    });
+  }
+  private readonly destroy = inject(DestroyRef);
+
+  /** Lets a new look show as soon as it is chosen. */
+  private readonly restyle = effect(() => {
+    this.themes.current();
+    untracked(() => this.fit());
+  });
+
+  private start() {
+    const today = dateKey(new Date());
+    this.today.set(today);
+    this.entries.set([layOut(today, '', measureFallback)]);
+    this.ready.set(true);
+    afterNextRender(
+      () => {
+        this.fit();
+        // Moves are animated only once the book has been put in its place.
+        requestAnimationFrame(() => requestAnimationFrame(() => this.settled.set(true)));
+      },
+      { injector: this.injector },
+    );
+  }
+
+  // ---- Fitting and painting ----
+
+  protected fit() {
+    if (!this.ready()) return;
+    const { innerWidth: width, innerHeight: height } = window;
+    const single = width < height * 1.05;
+    this.single.set(single);
+    this.scale.set(
+      Math.min((width - (single ? 20 : 90)) / (PAGE_W * (single ? 1 : 2)), (height - 108) / PAGE_H),
+    );
+    this.resolution = Math.min(3, this.scale() * Math.max(1, devicePixelRatio));
+    this.painter.prepare(this.themes.current(), this.resolution);
+    const front = this.painter.cover();
+    const cover = this.coverCanvas()!.nativeElement;
+    cover.width = front.width;
+    cover.height = front.height;
+    cover.getContext('2d')!.drawImage(front, 0, 0);
+    for (const ref of [this.leftCanvas(), this.rightCanvas()]) {
+      ref!.nativeElement.width = Math.round(PAGE_W * this.resolution);
+      ref!.nativeElement.height = Math.round(PAGE_H * this.resolution);
+    }
+    const turn = this.turnCanvas()!.nativeElement;
+    turn.width = Math.round((PAGE_W + TURN_MARGIN) * 2 * this.resolution);
+    turn.height = Math.round((PAGE_H + TURN_MARGIN * 2) * this.resolution);
+    if (!this.turning()) this.paintSpread();
+    this.placePen();
+  }
+
+  private context(side: Side) {
+    return (side === 'left' ? this.leftCanvas() : this.rightCanvas())!.nativeElement.getContext(
+      '2d',
+    )!;
+  }
+
+  private inkFor(face: Face | undefined): [EntryLayout?, Set<number>?] {
+    if (face?.kind !== 'page') return [];
+    const entry = this.entries().find(({ date }) => date === face.date);
+    return [entry, face.date === this.activeDate() ? this.pending : undefined];
+  }
+
+  private paintSpread(left = this.spread() * 2 - 1, right = this.spread() * 2) {
+    const faces = this.faces();
+    this.painter.paint(this.context('left'), faces[left], 'left', ...this.inkFor(faces[left]));
+    this.painter.paint(this.context('right'), faces[right], 'right', ...this.inkFor(faces[right]));
+    if (this.current) this.current.under = undefined;
+    this.drawCurrent();
+  }
+
+  /** Draws the letter the pen is busy with, as far as it has got. */
+  private drawCurrent() {
+    const now = this.current;
+    const ctx = now && this.pageContext(now.glyph);
+    if (!now || !ctx) return;
+    // Each frame starts again from the page underneath, so that a letter looks the same while
+    // it is being written as it does afterwards.
+    if (now.under) {
+      const { image, x, y } = now.under;
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(x, y, image.width, image.height);
+      ctx.drawImage(image, x, y);
+      ctx.restore();
+    } else {
+      const [left, top, right, bottom] = boundsOf(now.glyph, now.trace);
+      const x = Math.max(0, Math.floor(left * this.resolution));
+      const y = Math.max(0, Math.floor(top * this.resolution));
+      const image = document.createElement('canvas');
+      image.width = Math.max(1, Math.ceil(right * this.resolution) - x);
+      image.height = Math.max(1, Math.ceil(bottom * this.resolution) - y);
+      image.getContext('2d')!.drawImage(ctx.canvas, -x, -y);
+      now.under = { image, x, y };
+    }
+    drawPartial(ctx, now.glyph, now.trace, now.stroke, now.distance, this.painter.ink);
+  }
+
+  private pageContext(glyph: Glyph) {
+    const entry = this.active();
+    if (!entry) return null;
+    const place = this.place(entry, glyph);
+    return place.spread === this.spread() ? this.context(place.side) : null;
+  }
+
+  /** Where a spot on an entry's page falls in the book. */
+  private place(entry: EntryLayout, spot: { page: number; x: number; y: number }) {
+    const face = this.starts().get(entry.date)! + spot.page;
+    const side: Side = face % 2 ? 'left' : 'right';
+    return {
+      spread: Math.ceil(face / 2),
+      side,
+      x: spot.x + (side === 'right' ? PAGE_W : 0),
+      y: spot.y,
+    };
+  }
+
+  // ---- Turning pages ----
+
+  protected async open() {
+    if (this.turning() || this.spread() || !(await this.unlock())) return;
+    this.activate(this.today());
+    // A fresh day starts with the pen writing the date.
+    const entry = this.active()!;
+    if (!hasContent(entry)) {
+      this.pending = new Set(entry.glyphs.filter(({ key }) => key < 0).map(({ key }) => key));
+    }
+    this.focusPaper();
+    await this.turnTo(1);
+    this.follow = true;
+    this.run();
+  }
+
+  /** Asks for the passcode if needed. Resolves to whether the diary can be opened. */
+  private async unlock(): Promise<boolean> {
+    if (this.opening || this.sealing) return false;
+    this.sound.wake();
+    if (!this.store.locked()) return true;
+    this.opening = true;
+    try {
+      const { LockDialog } = await import('./lock-dialog');
+      const dialog = this.dialog.open(LockDialog, { restoreFocus: false });
+      const answer = await firstValueFrom(dialog.afterClosed());
+      if (answer === 'restore') {
+        const restored = await this.askForBackup();
+        if (!restored) return false;
+        this.reportRestored(restored);
+      } else if (!answer) return false;
+      await this.loadEntries();
+      this.touched();
+      this.sound.clasp();
+      await new Promise((resolve) => setTimeout(resolve, CLASP_SECONDS * 1000));
+      return true;
+    } finally {
+      this.opening = false;
+    }
+  }
+
+  private async loadEntries() {
+    const saved = await this.store.load();
+    const today = this.today();
+    if (!saved.has(today)) saved.set(today, { date: today, text: '' });
+    this.entries.set(
+      [...saved.values()]
+        .sort((a, b) => (a.date < b.date ? -1 : 1))
+        .map(({ date, text, sketches }) => layOut(date, text, measureFallback, sketches)),
+    );
+    this.undoable.set([]);
+    this.redoable.set([]);
+  }
+
+  // ---- Backups ----
+
+  protected async backUp() {
+    if (!(await this.unlock())) return;
+    const backup = await this.store.backup();
+    if (backup) {
+      const url = URL.createObjectURL(
+        new Blob([JSON.stringify(backup)], { type: 'application/json' }),
+      );
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `diary-backup-${dateKey(new Date())}.json`;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      const days = Object.keys(backup.entries).length;
+      this.notify(`Backup with ${days} ${days === 1 ? 'day' : 'days'} sent to your downloads.`);
+    } else {
+      this.notify('The backup could not be made, because the latest changes are not saved.');
+    }
+    this.lockIfClosed();
+  }
+
+  protected async restore() {
+    if (this.turning() || this.sealing || this.opening) return;
+    // Without a diary here there is nothing to unlock: the backup brings its own lock.
+    const fresh = this.store.locked() && this.store.lockState() !== 'set';
+    if (!fresh && !(await this.unlock())) return;
+    this.finishWriting();
+    const restored = await this.askForBackup();
+    if (!restored) return this.lockIfClosed();
+    if (this.store.locked()) return;
+    this.reportRestored(restored);
+    // The open day may have changed, so it is loaded again along with everything else.
+    this.activeDate.set('');
+    await this.loadEntries();
+    this.touched();
+    if (this.spread()) this.goToToday();
+    else await this.open();
+  }
+
+  private async askForBackup(): Promise<Restored | undefined> {
+    const { RestoreDialog } = await import('./restore-dialog');
+    return firstValueFrom(this.dialog.open(RestoreDialog, { restoreFocus: false }).afterClosed());
+  }
+
+  private reportRestored({ days, unreadable }: Restored) {
+    const found = days
+      ? `Restored ${days} ${days === 1 ? 'day' : 'days'}.`
+      : 'Everything in that backup was already here.';
+    this.notify(
+      unreadable ? `${found} ${unreadable} in the file were damaged and left out.` : found,
+    );
+  }
+
+  private notify(message: string) {
+    this.notice.set(message);
+    clearTimeout(this.noticeTimer);
+    this.noticeTimer = setTimeout(() => this.notice.set(''), 7000);
+  }
+
+  private lockIfClosed() {
+    if (!this.spread() && !this.turning()) void this.seal();
+  }
+
+  /** Closes the diary, which locks it. */
+  protected lock() {
+    this.dialog.closeAll();
+    this.stopFollowing();
+    if (this.spread() || this.turning()) void this.turnTo(0);
+    else void this.seal();
+  }
+
+  /** Once the cover is shut: saves what is left, then forgets the key and everything readable. */
+  private async seal() {
+    if (this.sealing || this.store.locked()) return;
+    this.sealing = true;
+    this.paper()?.nativeElement.blur();
+    try {
+      // If saving fails the diary stays unlocked, because locking would lose the text.
+      if (!(await this.store.flush())) return;
+      this.store.lock();
+      this.pending.clear();
+      this.current = null;
+      this.writing.set(false);
+      this.stopDrawing();
+      this.undoable.set([]);
+      this.redoable.set([]);
+      this.drawnUnder = undefined;
+      this.activeDate.set('');
+      this.selection.set([0, 0]);
+      this.entries.set([layOut(this.today(), '', measureFallback)]);
+      this.session.update((session) => session + 1);
+      this.paintSpread();
+      this.sound.clasp();
+    } finally {
+      this.sealing = false;
+    }
+  }
+
+  protected touched() {
+    // Coming back to a diary that should have locked must not keep it open.
+    if (!this.lockWhenIdle()) this.lastTouch = Date.now();
+  }
+
+  private lockWhenIdle(): boolean {
+    if (this.store.locked() || this.opening) return false;
+    if (Date.now() - this.lastTouch < IDLE_MINUTES * 60_000) return false;
+    this.lastTouch = Date.now();
+    this.lock();
+    return true;
+  }
+
+  protected leaving(event: BeforeUnloadEvent) {
+    if (this.store.unsaved) event.preventDefault();
+  }
+
+  protected async next() {
+    if (!this.spread()) return this.open();
+    this.leaf(1);
+  }
+
+  protected previous() {
+    this.leaf(-1);
+  }
+
+  private leaf(direction: 1 | -1) {
+    this.stopFollowing();
+    if (this.single() && !this.turning()) {
+      const ahead: Side = direction === 1 ? 'right' : 'left';
+      if (this.side() !== ahead && this.spread()) {
+        this.side.set(ahead);
+        return;
+      }
+    }
+    const from = this.turnTarget ?? this.spread();
+    void this.turnTo(Math.max(0, Math.min(this.lastSpread(), from + direction)));
+  }
+
+  /** Leafing away: whatever the pen had left to write is simply there. */
+  private stopFollowing() {
+    this.sound.wake();
+    this.follow = false;
+    this.goalX = null;
+    this.finishWriting();
+  }
+
+  private finishWriting() {
+    if (!this.pending.size && !this.current) return;
+    this.pending.clear();
+    this.current = null;
+    this.writing.set(false);
+    this.sound.scribble(0);
+    if (!this.turning()) this.paintSpread();
+  }
+
+  protected goToToday() {
+    this.goToDate(this.today());
+  }
+
+  private goToDate(date: string) {
+    this.stopFollowing();
+    this.stopDrawing();
+    this.activate(date);
+    this.focusPaper();
+    this.follow = true;
+    this.run();
+  }
+
+  /** Turns to a spread. Asking again during a turn changes where the book ends up. */
+  private async turnTo(target: number): Promise<void> {
+    const running = this.turning();
+    this.turnTarget = target;
+    if (running) return;
+    this.turning.set(true);
+    while (this.turnTarget !== null && this.turnTarget !== this.spread()) {
+      // The cover always opens onto the first page before anything else.
+      const from = this.spread();
+      const to: number = from === 0 ? 1 : this.turnTarget === 0 && from > 1 ? 1 : this.turnTarget;
+      await this.turnLeaf(from, to);
+      this.spread.set(to);
+      this.coverTurning.set(false);
+      this.paintSpread();
+      // The cover has to be in its new place before the picture of it turning goes away.
+      await new Promise<void>((resolve) =>
+        afterNextRender(() => resolve(), { injector: this.injector }),
+      );
+    }
+    this.turnTarget = null;
+    this.turning.set(false);
+    const turn = this.turnCanvas()?.nativeElement;
+    turn?.getContext('2d')!.setTransform(1, 0, 0, 1, 0, 0);
+    turn?.getContext('2d')!.clearRect(0, 0, turn.width, turn.height);
+    if (this.spread()) this.run();
+    else await this.seal();
+  }
+
+  private turnLeaf(from: number, to: number): Promise<void> {
+    const forward = to > from;
+    const cover = from === 0 || to === 0;
+    // Hidden tabs do not animate, and a diary locking itself there must not wait.
+    const still = document.hidden || matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const faces = this.faces();
+    const low = Math.min(from, to);
+    const high = Math.max(from, to);
+    const render = (index: number, side: Side) =>
+      this.painter.render(faces[index], side, ...this.inkFor(faces[index]));
+    const leaf: Leaf = {
+      right: cover ? this.painter.cover() : render(low * 2, 'right'),
+      left: cover ? this.painter.insideCover() : render(high * 2 - 1, 'left'),
+      forward,
+      stiff: cover,
+      overhang: cover ? OVERHANG : 0,
+    };
+    const seconds = cover ? COVER_SECONDS : PAGE_SECONDS;
+    if (cover) this.closed.set(to === 0);
+    this.side.set(forward && !cover && this.single() ? 'left' : 'right');
+    if (still) return Promise.resolve();
+
+    const ctx = this.turnCanvas()!.nativeElement.getContext('2d')!;
+    drawTurn(ctx, leaf, 0, this.resolution);
+    this.paintSpread(low * 2 - 1, high * 2);
+    this.coverTurning.set(cover);
+    if (cover) this.sound.turnCover(seconds);
+    else this.sound.turnPage(seconds);
+    return new Promise((resolve) => {
+      let began = 0;
+      const step = (time: number) => {
+        began ||= time;
+        const t = Math.min(1, (time - began) / (seconds * 1000));
+        const eased = t < 0.5 ? 2 * t * t : 1 - (2 - 2 * t) ** 2 / 2;
+        drawTurn(ctx, leaf, eased, this.resolution);
+        if (t < 1) requestAnimationFrame(step);
+        else resolve();
+      };
+      requestAnimationFrame(step);
+    });
+  }
+
+  // ---- Typing ----
+
+  private activate(date: string, offset?: number) {
+    if (date !== this.activeDate()) {
+      this.finishWriting();
+      const left = this.activeDate();
+      // A day opened from the calendar and left empty never happened.
+      this.entries.update((entries) => {
+        const kept = entries.filter(
+          (entry) =>
+            hasContent(entry) ||
+            entry.date === date ||
+            entry.date === this.today() ||
+            entry.date !== left,
+        );
+        if (!kept.some((entry) => entry.date === date)) {
+          kept.push(layOut(date, '', measureFallback));
+          kept.sort((a, b) => (a.date < b.date ? -1 : 1));
+        }
+        return kept;
+      });
+      this.activeDate.set(date);
+      this.paper()!.nativeElement.value = this.active()!.text;
+    }
+    const at = offset ?? this.active()!.text.length;
+    this.select(at, at);
+  }
+
+  private select(anchor: number, head: number) {
+    const paper = this.paper()!.nativeElement;
+    paper.setSelectionRange(
+      Math.min(anchor, head),
+      Math.max(anchor, head),
+      head < anchor ? 'backward' : 'forward',
+    );
+    this.selection.set([Math.min(anchor, head), Math.max(anchor, head)]);
+  }
+
+  private focusPaper() {
+    this.paper()!.nativeElement.focus({ preventScroll: true });
+  }
+
+  protected typed() {
+    const paper = this.paper()!.nativeElement;
+    const before = this.active();
+    if (!before || this.store.locked() || before.text === paper.value) return;
+    this.sound.wake();
+    this.follow = true;
+    this.goalX = null;
+    const after = layOut(before.date, paper.value, measureFallback, before.sketches);
+    const revision = revise(before, after, this.pending);
+    this.pending = revision.pending;
+
+    const kept = this.current && after.byKey.get(this.current.glyph.key);
+    const same =
+      kept &&
+      this.pending.has(kept.key) &&
+      kept.cluster === this.current!.glyph.cluster &&
+      kept.x === this.current!.glyph.x &&
+      kept.line === this.current!.glyph.line &&
+      kept.page === this.current!.glyph.page;
+    const interrupted = !!this.current && !same;
+    if (interrupted) this.current = null;
+
+    const grew = after.pages !== before.pages;
+    this.entries.update((entries) => entries.map((entry) => (entry === before ? after : entry)));
+    this.selectionChanged();
+    if (this.spread() > this.lastSpread()) this.spread.set(this.lastSpread());
+    if ((revision.disturbed || interrupted || grew) && !this.turning()) this.paintSpread();
+    this.saveEntry(after);
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) this.finishWriting();
+    this.run();
+  }
+
+  protected selectionChanged() {
+    const { selectionStart, selectionEnd } = this.paper()!.nativeElement;
+    const [start, end] = this.selection();
+    if (start === selectionStart && end === selectionEnd) return;
+    this.selection.set([selectionStart, selectionEnd]);
+    this.run();
+  }
+
+  protected paperKey(event: KeyboardEvent) {
+    if (event.isComposing) return;
+    if (event.key === 'PageUp' || event.key === 'PageDown') {
+      event.preventDefault();
+      if (event.key === 'PageUp') this.previous();
+      else void this.next();
+      return;
+    }
+    const moves: Record<string, CaretMove> = {
+      ArrowUp: 'up',
+      ArrowDown: 'down',
+      Home: 'home',
+      End: 'end',
+    };
+    const move = moves[event.key];
+    const entry = this.active();
+    if (!move || !entry || event.ctrlKey || event.metaKey || event.altKey) {
+      this.goalX = null;
+      if (event.key.startsWith('Arrow')) this.follow = true;
+      return;
+    }
+    // The hidden field wraps its text differently from the page, so lines are found here.
+    event.preventDefault();
+    const paper = this.paper()!.nativeElement;
+    const backward = paper.selectionDirection === 'backward';
+    const head = backward ? paper.selectionStart : paper.selectionEnd;
+    const anchor = backward ? paper.selectionEnd : paper.selectionStart;
+    if (move === 'up' || move === 'down') this.goalX ??= caretAt(entry, head).x;
+    else this.goalX = null;
+    const target = moveCaret(entry, head, move, this.goalX ?? undefined);
+    this.follow = true;
+    this.select(event.shiftKey ? anchor : target, target);
+    this.run();
+  }
+
+  protected documentKey(event: KeyboardEvent) {
+    if (!this.ready() || this.dialog.openDialogs.length) return;
+    if (this.drawing()) {
+      const key = event.key.toLowerCase();
+      if ((event.ctrlKey || event.metaKey) && (key === 'z' || key === 'y')) {
+        event.preventDefault();
+        this.stepHistory(key === 'y' || event.shiftKey ? 'redo' : 'undo');
+        return;
+      }
+      if (key === 'escape') {
+        void this.toggleDrawing();
+        return;
+      }
+    }
+    if (event.ctrlKey || event.metaKey) return;
+    const target = event.target as HTMLElement;
+    // A toolbar button keeps the focus after a click, but letters are still meant for the page.
+    const letter = event.key.length === 1 && event.key !== ' ' && !!this.spread();
+    if (target.closest('textarea') || (target.closest('button') && !letter)) return;
+    if (!this.spread()) {
+      if (event.key === 'Enter' || event.key === 'ArrowRight') void this.open();
+    } else if (event.key === 'ArrowLeft' || event.key === 'PageUp') this.previous();
+    else if (event.key === 'ArrowRight' || event.key === 'PageDown') void this.next();
+    else if (event.key.length === 1) {
+      // Focus moves before the character lands, so it is typed into the diary.
+      this.stopDrawing();
+      this.focusPaper();
+    }
+  }
+
+  // ---- Pointer ----
+
+  private spotUnder(event: PointerEvent) {
+    const box = (event.currentTarget as HTMLElement).getBoundingClientRect();
+    const x = ((event.clientX - box.left) / box.width) * PAGE_W * 2;
+    const y = ((event.clientY - box.top) / box.height) * PAGE_H;
+    const right = x >= PAGE_W;
+    const face = this.faces()[this.spread() * 2 - (right ? 0 : 1)];
+    return { face, x: right ? x - PAGE_W : x, y };
+  }
+
+  protected pagePressed(event: PointerEvent) {
+    if (this.drawing()) return this.drawPressed(event);
+    if (event.button || this.turning() || !this.spread()) return;
+    event.preventDefault();
+    this.sound.wake();
+    const { face, x, y } = this.spotUnder(event);
+    if (face?.kind === 'blank') this.activate(this.entries().at(-1)!.date);
+    else if (face?.kind !== 'page') return;
+    else {
+      const entry = this.entries().find(({ date }) => date === face.date)!;
+      const starts = this.faces().indexOf(face);
+      this.activate(face.date, offsetAt(entry, face.page, x, y));
+      // Leaving an empty day can move this page to another spread.
+      this.dragging =
+        this.faces().findIndex(
+          (other) => other.kind === 'page' && other.date === face.date && other.page === face.page,
+        ) === starts;
+    }
+    if (this.dragging) (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+    if (this.spread() > this.lastSpread()) this.spread.set(this.lastSpread());
+    this.paintSpread();
+    this.goalX = null;
+    this.follow = true;
+    this.focusPaper();
+    this.run();
+  }
+
+  protected pageDragged(event: PointerEvent) {
+    if (this.drawing()) return this.drawMoved(event);
+    if (!this.dragging) return;
+    const { face, x, y } = this.spotUnder(event);
+    const entry = this.active();
+    if (face?.kind !== 'page' || !entry || face.date !== entry.date) return;
+    const paper = this.paper()!.nativeElement;
+    const anchor =
+      paper.selectionDirection === 'backward' ? paper.selectionEnd : paper.selectionStart;
+    this.select(anchor, offsetAt(entry, face.page, x, y));
+  }
+
+  protected pageReleased(event: PointerEvent) {
+    if (this.drawn?.pointer === event.pointerId) this.finishDrawing();
+    this.dragging = false;
+  }
+
+  // ---- Drawing ----
+
+  protected async toggleDrawing() {
+    if (this.drawing()) {
+      this.stopDrawing();
+      this.focusPaper();
+      return;
+    }
+    if (!this.spread()) await this.open();
+    if (!this.spread() || this.turning()) return;
+    this.stopFollowing();
+    this.paper()!.nativeElement.blur();
+    this.drawing.set(true);
+  }
+
+  private stopDrawing() {
+    if (this.drawn) this.finishDrawing();
+    this.drawing.set(false);
+    this.hovering.set(false);
+    this.erasing.set(false);
+    this.penLift = 1;
+  }
+
+  protected pickInk(ink: number) {
+    this.ink.set(ink);
+    this.erasing.set(false);
+  }
+
+  protected pickNib(nib: number) {
+    this.nib.set(nib);
+    this.erasing.set(false);
+  }
+
+  private saveEntry({ date, text, sketches }: EntryLayout) {
+    this.store.save(sketches.length ? { date, text, sketches } : { date, text });
+  }
+
+  private setSketches(date: string, sketches: Sketch[]) {
+    const before = this.entries().find((entry) => entry.date === date);
+    if (!before) return;
+    const after = layOut(date, before.text, measureFallback, sketches);
+    this.entries.update((entries) => entries.map((entry) => (entry === before ? after : entry)));
+    this.saveEntry(after);
+  }
+
+  private repaint() {
+    if (this.turning()) return;
+    if (this.spread() > this.lastSpread()) this.spread.set(this.lastSpread());
+    this.paintSpread();
+  }
+
+  private drawPressed(event: PointerEvent) {
+    if (event.button || this.drawn || this.turning() || !this.spread()) return;
+    // With a stylus in use, touches are the resting palm.
+    if (event.pointerType === 'pen') this.stylus = true;
+    else if (event.pointerType === 'touch' && this.stylus) return;
+    event.preventDefault();
+    (document.activeElement as HTMLElement | null)?.blur();
+    this.sound.wake();
+
+    const { face, x, y } = this.spotUnder(event);
+    if (face?.kind !== 'page' && face?.kind !== 'blank') return;
+    const entry =
+      face.kind === 'page'
+        ? this.entries().find(({ date }) => date === face.date)!
+        : this.entries().at(-1)!;
+    const target = event.currentTarget as HTMLElement;
+    const box = target.getBoundingClientRect();
+    const side: Side = (event.clientX - box.left) * 2 >= box.width ? 'right' : 'left';
+    // An empty page after the last entry becomes part of that entry.
+    const page = this.spread() * 2 - (side === 'right' ? 0 : 1) - this.starts().get(entry.date)!;
+    const width = this.widthFor(event, 0);
+    this.drawn = {
+      pointer: event.pointerId,
+      date: entry.date,
+      page,
+      side,
+      box,
+      stroke: this.erasing() ? undefined : new StrokeBuilder({ x, y, width }),
+      before: entry.sketches,
+      x,
+      y,
+      width,
+      time: event.timeStamp,
+    };
+    target.setPointerCapture(event.pointerId);
+    if (this.drawn.stroke) {
+      const source = this.context(side).canvas;
+      const under = (this.drawnUnder ??= document.createElement('canvas'));
+      under.width = source.width;
+      under.height = source.height;
+      under.getContext('2d')!.drawImage(source, 0, 0);
+      this.sound.tap();
+      this.showStroke();
+    } else this.erase(x, y);
+    this.holdPen(event, 0);
+  }
+
+  private widthFor(event: PointerEvent, speed: number) {
+    const { width } = NIBS[this.nib()];
+    if (event.pointerType === 'pen' && event.pressure) return width * (0.45 + event.pressure);
+    // Without pressure, a quick line comes out thinner, as it does with real ink.
+    return width * (1.12 - Math.min(0.45, speed / 3500));
+  }
+
+  private drawMoved(event: PointerEvent) {
+    const now = this.drawn;
+    if (!now) {
+      if (event.pointerType !== 'touch') this.holdPen(event, 1);
+      return;
+    }
+    if (event.pointerId !== now.pointer) return;
+    const moves = event.getCoalescedEvents?.() ?? [];
+    let travelled = 0;
+    const began = now.time;
+    for (const move of moves.length ? moves : [event]) {
+      const x =
+        ((move.clientX - now.box.left) / now.box.width) * PAGE_W * 2 -
+        (now.side === 'right' ? PAGE_W : 0);
+      const y = ((move.clientY - now.box.top) / now.box.height) * PAGE_H;
+      const distance = Math.hypot(x - now.x, y - now.y);
+      const seconds = Math.max(0.001, (move.timeStamp - now.time) / 1000);
+      travelled += distance;
+      if (now.stroke) {
+        now.width += (this.widthFor(move, distance / seconds) - now.width) * 0.25;
+        now.stroke.add({ x, y, width: now.width });
+      } else this.erase(x, y);
+      now.x = x;
+      now.y = y;
+      now.time = move.timeStamp;
+    }
+    const speed = travelled / Math.max(0.004, (now.time - began) / 1000);
+    this.sound.scribble(now.stroke ? speed : speed * 0.3);
+    clearTimeout(this.quiet);
+    this.quiet = setTimeout(() => this.sound.scribble(0), 45);
+    this.holdPen(event, 0);
+    if (now.stroke) this.drawFrame ||= requestAnimationFrame(() => this.showStroke());
+  }
+
+  /** Draws the unfinished stroke on top of the page as it was before. */
+  private showStroke() {
+    this.drawFrame = 0;
+    const now = this.drawn;
+    if (!now?.stroke || !this.drawnUnder || this.turning()) return;
+    const ctx = this.context(now.side);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.drawImage(this.drawnUnder, 0, 0);
+    ctx.scale(this.resolution, this.resolution);
+    drawDabs(ctx, now.stroke.dabs, this.painter.inkColour(this.ink()));
+  }
+
+  private erase(x: number, y: number) {
+    const now = this.drawn!;
+    const entry = this.entries().find(({ date }) => date === now.date);
+    if (!entry) return;
+    const left = entry.sketches.filter(
+      (sketch) => sketch.page !== now.page || !touches(sketch, now, { x, y }, ERASER_RADIUS),
+    );
+    if (left.length === entry.sketches.length) return;
+    // Pages are only given up once the eraser is lifted, so nothing shifts underneath it.
+    const after: EntryLayout = { ...entry, sketches: left };
+    this.entries.update((entries) => entries.map((other) => (other === entry ? after : other)));
+    this.repaint();
+  }
+
+  private finishDrawing() {
+    const now = this.drawn;
+    if (!now) return;
+    this.drawn = null;
+    cancelAnimationFrame(this.drawFrame);
+    this.drawFrame = 0;
+    clearTimeout(this.quiet);
+    this.sound.scribble(0);
+    this.penLift = 1;
+    this.placePen();
+    const entry = this.entries().find(({ date }) => date === now.date);
+    if (!entry) return;
+    const after = now.stroke
+      ? [...entry.sketches, now.stroke.finish(now.page, this.ink())]
+      : entry.sketches;
+    if (after === now.before) return;
+    this.undoable.update((changes) => [
+      ...changes.slice(-99),
+      { date: now.date, page: now.page, before: now.before, after },
+    ]);
+    this.redoable.set([]);
+    this.setSketches(now.date, after);
+    this.repaint();
+  }
+
+  protected stepHistory(direction: 'undo' | 'redo') {
+    if (this.drawn || this.turning()) return;
+    const [from, to] =
+      direction === 'undo' ? [this.undoable, this.redoable] : [this.redoable, this.undoable];
+    const change = from().at(-1);
+    if (!change) return;
+    from.update((changes) => changes.slice(0, -1));
+    to.update((changes) => [...changes, change]);
+    this.setSketches(change.date, direction === 'undo' ? change.before : change.after);
+    this.repaint();
+    // Show the page the change is on.
+    const face = this.starts().get(change.date)! + change.page;
+    if (this.single()) this.side.set(face % 2 ? 'left' : 'right');
+    const spread = Math.min(this.lastSpread(), Math.ceil(face / 2));
+    if (spread !== this.spread()) void this.turnTo(spread);
+  }
+
+  /** Keeps the pen, or the eraser, under the pointer. */
+  private holdPen(event: PointerEvent, lift: number) {
+    const box = (event.currentTarget as HTMLElement).getBoundingClientRect();
+    this.penAt = {
+      x: ((event.clientX - box.left) / box.width) * PAGE_W * 2,
+      y: ((event.clientY - box.top) / box.height) * PAGE_H,
+    };
+    this.penLift = lift;
+    this.hovering.set(true);
+    this.placePen();
+  }
+
+  protected pointerLeft() {
+    if (!this.drawn) this.hovering.set(false);
+  }
+
+  // ---- The pen ----
+
+  private run() {
+    if (this.frame || !this.ready() || this.drawing()) return;
+    this.lastTime = 0;
+    this.frame = requestAnimationFrame((time) => this.tick(time));
+  }
+
+  private tick(time: number) {
+    this.frame = 0;
+    const seconds = this.lastTime ? Math.min(0.05, (time - this.lastTime) / 1000) : 1 / 60;
+    this.lastTime = time;
+    const busy = !this.turning() && this.advance(seconds);
+    this.placePen();
+    if (busy) this.frame = requestAnimationFrame((next) => this.tick(next));
+    else this.sound.scribble(0);
+  }
+
+  /** Moves the pen on by a moment. Returns false once it has come to rest. */
+  private advance(seconds: number): boolean {
+    const entry = this.active();
+    if (!entry || !this.spread()) return false;
+    // A writer with more to put down writes faster.
+    const hurry = Math.min(16, 1 + Math.max(0, this.pending.size - 2) * 0.13);
+    let time = seconds;
+    let inked = 0;
+
+    while (time > 1e-5) {
+      this.current ??= this.pickNext(entry);
+      const now = this.current;
+      if (!now) break;
+      const place = this.place(entry, now.glyph);
+      if (place.spread !== this.spread()) {
+        this.sound.scribble(0);
+        void this.turnTo(place.spread);
+        return false;
+      }
+      this.side.set(place.side);
+      const shiftX = place.side === 'right' ? PAGE_W : 0;
+
+      if (!now.glyph.shape) {
+        time = this.writeFallback(now, time, hurry, shiftX);
+        inked += PEN_SPEED * seconds;
+        continue;
+      }
+      const stroke = now.trace.strokes[now.stroke];
+      if (!now.down) {
+        const [x, y] = pointAt(stroke, 0);
+        time = this.travel({ x: x + shiftX, y }, time, hurry);
+        if (time <= 0) break;
+        now.down = true;
+        now.distance = 0;
+        this.penLift = 0;
+        if (Math.random() < 0.7 / hurry) this.sound.tap();
+      }
+      // Small steps, so the pen slows into corners the way a hand does.
+      const speed = PEN_SPEED * hurry * (0.45 + 0.75 * easeThrough(stroke, now.distance));
+      const stretch = Math.min(
+        speed * time,
+        2.5 * Math.max(1, hurry / 3),
+        stroke.length - now.distance,
+      );
+      now.distance += stretch;
+      inked += stretch;
+      time -= stretch / speed;
+      const [x, y] = pointAt(stroke, now.distance);
+      this.penAt = { x: x + shiftX, y };
+      if (now.distance >= stroke.length - 1e-3) {
+        now.down = false;
+        now.distance = 0;
+        if (++now.stroke >= now.trace.strokes.length) {
+          this.drawCurrent();
+          this.pending.delete(now.glyph.key);
+          this.current = null;
+        }
+      }
+    }
+    this.drawCurrent();
+    this.sound.scribble(inked / seconds);
+
+    const writing = !!this.current || this.pending.size > 0;
+    if (writing !== this.writing()) this.writing.set(writing);
+    if (writing) return true;
+
+    // Nothing left to write: hover over the place where the next letter goes.
+    const caret = this.caret();
+    if (!caret) return false;
+    if (caret.spread !== this.spread()) {
+      if (this.follow) void this.turnTo(caret.spread);
+      return false;
+    }
+    if (this.follow) this.side.set(caret.side);
+    return this.travel({ x: caret.x + 3, y: caret.y - 2 }, seconds, 1) <= 0 || this.penLift < 1;
+  }
+
+  /** Moves the raised pen towards a point and returns the time left over on arrival. */
+  private travel(to: PenPoint, time: number, hurry: number): number {
+    const dx = to.x - this.penAt.x;
+    const dy = to.y - this.penAt.y;
+    const distance = Math.hypot(dx, dy);
+    const speed = AIR_SPEED * hurry + distance * 5;
+    const reach = speed * time;
+    this.penLift = Math.min(1, this.penLift + time * 9);
+    if (reach >= distance) {
+      this.penAt = to;
+      return time - distance / speed;
+    }
+    this.penAt = {
+      x: this.penAt.x + (dx / distance) * reach,
+      y: this.penAt.y + (dy / distance) * reach,
+    };
+    return 0;
+  }
+
+  private writeFallback(now: Writing, time: number, hurry: number, shiftX: number): number {
+    const { glyph } = now;
+    const duration = Math.max(0.08, (glyph.width * 3) / (PEN_SPEED * hurry));
+    const from = now.distance;
+    const to = Math.min(1, from + time / duration);
+    now.distance = to;
+    this.penLift = 0;
+    this.penAt = {
+      x: glyph.x + glyph.width * to + shiftX,
+      y: glyph.y - 6 + Math.sin(to * 20) * 6,
+    };
+    if (to >= 1) {
+      this.drawCurrent();
+      this.pending.delete(glyph.key);
+      this.current = null;
+    }
+    return time - (to - from) * duration;
+  }
+
+  private pickNext(entry: EntryLayout): Writing | null {
+    while (this.pending.size) {
+      let key = Infinity;
+      for (const candidate of this.pending) key = Math.min(key, candidate);
+      const glyph = entry.byKey.get(key);
+      if (glyph && (!glyph.shape || glyph.shape.strokes.length)) {
+        const face = this.starts().get(entry.date)! + glyph.page;
+        const pageFace = this.faces()[face];
+        const page = pageFace.kind === 'page' ? pageFace.page : 0;
+        const trace = traceOf(glyph, this.painter.seed(entry.date, page));
+        return { glyph, trace, stroke: 0, distance: 0, down: false };
+      }
+      this.pending.delete(key);
+    }
+    return null;
+  }
+
+  private placePen() {
+    const pen = this.pen()?.nativeElement;
+    if (!pen) return;
+    const { x, y } = this.penAt;
+    const lift = this.penLift;
+    // The hand pivots at the wrist, so the barrel leans as the nib moves.
+    const lean = Math.sin(x * 0.05) * 1.6 + Math.sin(y * 0.11) * 1.8 + lift * 3;
+    pen.style.transform = `translate(${x}px, ${y}px)`;
+    pen.style.setProperty('--lift', String(lift));
+    pen.style.setProperty('--lean', `${lean}deg`);
+  }
+
+  // ---- Everything else ----
+
+  protected async pickTheme() {
+    const { ThemeDialog } = await import('./theme-dialog');
+    this.dialog.open(ThemeDialog, {
+      // Low and undimmed, so that the diary can be seen changing.
+      position: { bottom: '64px' },
+      backdropClass: 'clear-backdrop',
+      maxWidth: 'min(660px, calc(100vw - 24px))',
+      autoFocus: '[aria-pressed=true]',
+    });
+  }
+
+  protected async pickDay() {
+    if (!(await this.unlock())) return;
+    const { DayPicker } = await import('./day-picker');
+    const written = this.entries()
+      .filter(hasContent)
+      .map((entry) => entry.date);
+    const picked = this.dialog.open(DayPicker, {
+      data: { written, selected: this.activeDate() || this.today() },
+      autoFocus: '.mat-calendar-body-active',
+      restoreFocus: false,
+    });
+    picked.afterClosed().subscribe(async (date?: string) => {
+      if (!date) {
+        this.lockIfClosed();
+        return;
+      }
+      if (this.store.locked()) return;
+      if (!this.spread()) {
+        this.activate(date);
+        this.focusPaper();
+        await this.turnTo(1);
+      }
+      this.goToDate(date);
+    });
+  }
+
+  protected visibilityChanged() {
+    if (document.visibilityState === 'hidden') {
+      this.store.flush();
+      this.sound.scribble(0);
+      return;
+    }
+    if (this.ready()) this.lockWhenIdle();
+    const today = dateKey(new Date());
+    if (!this.ready() || today === this.today()) return;
+    // The diary was left open overnight.
+    this.today.set(today);
+    if (!this.entries().some(({ date }) => date === today)) {
+      this.entries.update((entries) =>
+        [...entries, layOut(today, '', measureFallback)].sort((a, b) => (a.date < b.date ? -1 : 1)),
+      );
+      if (!this.turning()) this.paintSpread();
+    }
+  }
+}

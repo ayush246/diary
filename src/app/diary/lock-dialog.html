@@ -1,0 +1,84 @@
+<h2 mat-dialog-title>{{ title() }}</h2>
+@if (state() === 'unsupported' || state() === 'broken') {
+  <mat-dialog-content>
+    @if (state() === 'unsupported') {
+      <p>
+        This browser can’t encrypt or store the diary here. Open it over https or on localhost, with
+        site storage allowed.
+      </p>
+    } @else {
+      <p>
+        There are encrypted entries here, but the lock that opens them is missing or damaged.
+        Nothing has been changed or deleted.
+      </p>
+    }
+  </mat-dialog-content>
+  <mat-dialog-actions align="end">
+    @if (state() === 'broken') {
+      <button matButton type="button" class="change" mat-dialog-close="restore">
+        Restore a backup
+      </button>
+    }
+    <button matButton type="button" mat-dialog-close>Close</button>
+  </mat-dialog-actions>
+} @else {
+  <form (submit)="submit($event)">
+    <mat-dialog-content>
+      @if (state() === 'new') {
+        <p>It locks and encrypts everything you write. A few unrelated words work well.</p>
+        <p><strong>If you forget it, your diary can’t be recovered.</strong></p>
+      }
+      @if (state() === 'set') {
+        <mat-form-field>
+          <mat-label>{{ changing() ? 'Current passcode' : 'Passcode' }}</mat-label>
+          <input
+            #current
+            matInput
+            type="password"
+            autocomplete="current-password"
+            cdkFocusInitial
+          />
+        </mat-form-field>
+      }
+      @if (choosing()) {
+        <mat-form-field>
+          <mat-label>New passcode</mat-label>
+          <input #next matInput type="password" autocomplete="new-password" />
+          <mat-hint>At least {{ minimum }} characters</mat-hint>
+        </mat-form-field>
+        <mat-form-field>
+          <mat-label>Repeat new passcode</mat-label>
+          <input #repeat matInput type="password" autocomplete="new-password" />
+        </mat-form-field>
+      }
+      <div class="error" role="alert">{{ error() }}</div>
+    </mat-dialog-content>
+    <mat-dialog-actions align="end">
+      @if (state() === 'set') {
+        <button
+          matButton
+          type="button"
+          class="change"
+          [disabled]="busy()"
+          (click)="toggleChanging()"
+        >
+          {{ changing() ? 'Back' : 'Change passcode' }}
+        </button>
+      }
+      @if (state() === 'new') {
+        <button
+          matButton
+          type="button"
+          class="change"
+          [disabled]="busy()"
+          mat-dialog-close="restore"
+        >
+          Restore a backup
+        </button>
+      }
+      <button matButton="filled" type="submit" [disabled]="busy()">
+        {{ state() === 'new' ? 'Set passcode' : changing() ? 'Change and unlock' : 'Unlock' }}
+      </button>
+    </mat-dialog-actions>
+  </form>
+}

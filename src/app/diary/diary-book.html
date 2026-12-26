@@ -1,0 +1,373 @@
+@if (ready()) {
+  <div class="stage" [class.settled]="settled()" [class.closed]="closed()">
+    <div
+      class="book"
+      [style.transform]="bookTransform()"
+      [style.width.px]="pageW * 2"
+      [style.height.px]="pageH"
+    >
+      <div class="board left" [class.off]="!spread() || coverTurning()"></div>
+      <div class="board right"></div>
+      <div class="stack left" [class.off]="spread() < 2"></div>
+      <div class="stack right"></div>
+
+      <div
+        class="pages"
+        [class.drawing]="drawing()"
+        (pointerdown)="pagePressed($event)"
+        (pointermove)="pageDragged($event)"
+        (pointerup)="pageReleased($event)"
+        (pointercancel)="pageReleased($event)"
+        (pointerleave)="pointerLeft()"
+      >
+        <canvas #left class="page" aria-hidden="true"></canvas>
+        <canvas #right class="page right" aria-hidden="true"></canvas>
+        @for (mark of highlights(); track $index) {
+          <div
+            class="highlight"
+            [style.left.px]="mark.x"
+            [style.top.px]="mark.y - 21"
+            [style.width.px]="mark.width"
+            [style.height.px]="lineH"
+          ></div>
+        }
+        @if (focused() && !writing() && caretInView(); as caret) {
+          <div class="caret" [style.left.px]="caret.x + 1" [style.top.px]="caret.y - 19"></div>
+        }
+      </div>
+
+      @for (id of [session()]; track id) {
+        <textarea
+          #paper
+          class="paper"
+          spellcheck="false"
+          autocomplete="off"
+          [attr.aria-label]="'Diary entry for ' + activeHeading()"
+          [tabindex]="closed() ? -1 : 0"
+          [style.left.px]="caretInView()?.x ?? pageW"
+          [style.top.px]="(caretInView()?.y ?? pageH / 2) - 20"
+          (input)="typed()"
+          (keydown)="paperKey($event)"
+          (select)="selectionChanged()"
+          (selectionchange)="selectionChanged()"
+          (keyup)="selectionChanged()"
+          (focus)="focused.set(true)"
+          (blur)="focused.set(false)"
+        ></textarea>
+      }
+
+      <div class="ribbon" aria-hidden="true"></div>
+      <canvas
+        #cover
+        class="cover"
+        aria-hidden="true"
+        [class.off]="spread() > 0 || coverTurning()"
+        [style.left.px]="pageW"
+        [style.top.px]="-overhang"
+        [style.width.px]="pageW + overhang"
+        [style.height.px]="pageH + overhang * 2"
+      ></canvas>
+
+      <canvas
+        #turn
+        class="turn"
+        aria-hidden="true"
+        [style.left.px]="-turnMargin"
+        [style.top.px]="-turnMargin"
+        [style.width.px]="(pageW + turnMargin) * 2"
+        [style.height.px]="pageH + turnMargin * 2"
+      ></canvas>
+
+      @if (atStart()) {
+        <svg class="clasp" [class.open]="!store.locked()" viewBox="0 0 150 76" aria-hidden="true">
+          <defs>
+            <linearGradient id="strap" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0" class="strap-light" />
+              <stop offset="0.5" class="strap" />
+              <stop offset="1" class="strap-dark" />
+            </linearGradient>
+            <linearGradient id="brass" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0" class="metal-bright" />
+              <stop offset="0.45" class="metal" />
+              <stop offset="0.6" class="metal-light" />
+              <stop offset="1" class="metal-dark" />
+            </linearGradient>
+          </defs>
+          <path d="M34 17 H146 V59 H34 Q22 38 34 17 Z" fill="url(#strap)" />
+          <path
+            d="M146 21 H37 Q28 38 37 55 H146"
+            fill="none"
+            stroke="#a9c4b6"
+            stroke-opacity="0.35"
+            stroke-dasharray="5 3.5"
+          />
+          <rect x="6" y="6" width="58" height="64" rx="9" fill="url(#brass)" />
+          <rect
+            x="10"
+            y="10"
+            width="50"
+            height="56"
+            rx="6"
+            fill="none"
+            stroke="#6e4f1f"
+            stroke-opacity="0.6"
+          />
+          <path
+            d="M35 27 a7 7 0 0 1 3.6 13 L41 52 H29 L31.4 40 A7 7 0 0 1 35 27 Z"
+            fill="#20150a"
+          />
+        </svg>
+        <button
+          type="button"
+          class="cover-button"
+          aria-label="Open the diary"
+          (click)="open()"
+        ></button>
+      } @else if (!turning() && !drawing()) {
+        <div class="page-edge left" (click)="previous()"></div>
+        @if (!atEnd()) {
+          <div class="page-edge right" (click)="next()"></div>
+        }
+      }
+
+      <svg
+        #pen
+        class="pen"
+        [class.away]="drawing() ? !hovering() || turning() : !focused() || !caretInView()"
+        [class.erasing]="erasing()"
+        [class.held]="drawing()"
+        width="1"
+        height="1"
+        aria-hidden="true"
+      >
+        <defs>
+          <linearGradient id="barrel" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0" class="pen-mid" />
+            <stop offset="0.22" class="pen-light" />
+            <stop offset="0.36" class="pen-base" />
+            <stop offset="1" class="pen-dark" />
+          </linearGradient>
+          <linearGradient id="gilt" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0" class="metal" />
+            <stop offset="0.3" class="metal-bright" />
+            <stop offset="0.6" class="metal" />
+            <stop offset="1" class="metal-dark" />
+          </linearGradient>
+        </defs>
+        <g class="rubber">
+          <rect x="-9" y="-9" width="40" height="19" rx="4" fill="#d98a86" />
+          <rect x="9" y="-9.5" width="23" height="20" rx="2" fill="#f1ead9" />
+          <path d="M13 -9.5 V10.5 M28 -9.5 V10.5" stroke="#2c5145" stroke-width="1.6" />
+        </g>
+        <g class="pen-shadow">
+          <path d="M0 0 L34 -6 L74 -10 L330 -11 Q344 0 330 11 L74 10 L34 6 Z" />
+        </g>
+        <g class="pen-body">
+          <path d="M0 0 C10 -2 20 -7 36 -7.5 L36 7.5 C20 7 10 2 0 0 Z" fill="url(#gilt)" />
+          <path d="M3 0 L25 0" stroke="#4d3714" stroke-width="0.7" />
+          <circle cx="26" cy="0" r="1.5" fill="#4d3714" />
+          <path
+            d="M34 -7.5 C48 -8 62 -9.5 78 -10 L78 10 C62 9.5 48 8 34 7.5 Z"
+            fill="url(#barrel)"
+          />
+          <rect x="78" y="-10.6" width="6" height="21.2" rx="1" fill="url(#gilt)" />
+          <path
+            d="M84 -11 C150 -14 240 -13.5 322 -10 Q338 -6 338 0 Q338 6 322 10 C240 13.5 150 14 84 11 Z"
+            fill="url(#barrel)"
+          />
+          <rect x="226" y="-13.4" width="3.5" height="26.8" rx="1" fill="url(#gilt)" />
+          <rect x="233" y="-13.3" width="1.6" height="26.6" fill="url(#gilt)" />
+        </g>
+      </svg>
+    </div>
+  </div>
+
+  <nav class="tools" aria-label="Diary">
+    @if (drawing()) {
+      <div class="group" role="group" aria-label="Ink">
+        @for (choice of inks(); track $index; let i = $index) {
+          <button
+            type="button"
+            class="swatch"
+            [attr.aria-label]="choice.name + ' ink'"
+            [attr.aria-pressed]="!erasing() && ink() === i"
+            [matTooltip]="choice.name"
+            (click)="pickInk(i)"
+          >
+            <span [style.background]="choice.colour"></span>
+          </button>
+        }
+      </div>
+      <div class="group" role="group" aria-label="Line">
+        @for (choice of nibs; track choice.name; let i = $index) {
+          <button
+            type="button"
+            class="swatch"
+            [attr.aria-label]="choice.name + ' line'"
+            [attr.aria-pressed]="!erasing() && nib() === i"
+            [matTooltip]="choice.name"
+            (click)="pickNib(i)"
+          >
+            <span
+              [style.background]="inks()[ink()].colour"
+              [style.width.px]="4 + choice.width * 1.6"
+              [style.height.px]="4 + choice.width * 1.6"
+            ></span>
+          </button>
+        }
+      </div>
+      <div class="group">
+        <button
+          matIconButton
+          type="button"
+          class="toggle"
+          aria-label="Eraser"
+          matTooltip="Eraser: removes whole strokes"
+          [attr.aria-pressed]="erasing()"
+          (click)="erasing.set(!erasing())"
+        >
+          <mat-icon>ink_eraser</mat-icon>
+        </button>
+        <button
+          matIconButton
+          type="button"
+          aria-label="Undo"
+          matTooltip="Undo"
+          [disabled]="!undoable().length"
+          (click)="stepHistory('undo')"
+        >
+          <mat-icon>undo</mat-icon>
+        </button>
+        <button
+          matIconButton
+          type="button"
+          aria-label="Redo"
+          matTooltip="Redo"
+          [disabled]="!redoable().length"
+          (click)="stepHistory('redo')"
+        >
+          <mat-icon>redo</mat-icon>
+        </button>
+      </div>
+    }
+    <div class="group">
+      <button
+        matIconButton
+        type="button"
+        aria-label="Previous page"
+        matTooltip="Previous page"
+        [disabled]="atStart()"
+        [disabledInteractive]="true"
+        (click)="atStart() || previous()"
+      >
+        <mat-icon>arrow_back</mat-icon>
+      </button>
+      <button
+        matIconButton
+        type="button"
+        class="toggle"
+        aria-label="Draw"
+        [attr.aria-pressed]="drawing()"
+        [matTooltip]="drawing() ? 'Back to writing' : 'Draw'"
+        (click)="toggleDrawing()"
+      >
+        <mat-icon>draw</mat-icon>
+      </button>
+      @if (!drawing()) {
+        <button
+          matIconButton
+          type="button"
+          aria-label="Go to today"
+          matTooltip="Today"
+          (click)="closed() ? open() : goToToday()"
+        >
+          <mat-icon>today</mat-icon>
+        </button>
+        <button
+          matIconButton
+          type="button"
+          aria-label="Find a day"
+          matTooltip="Find a day"
+          (click)="pickDay()"
+        >
+          <mat-icon>calendar_month</mat-icon>
+        </button>
+        <button
+          matIconButton
+          type="button"
+          [attr.aria-label]="sound.muted() ? 'Turn sound on' : 'Turn sound off'"
+          [matTooltip]="sound.muted() ? 'Turn sound on' : 'Turn sound off'"
+          (click)="sound.toggle()"
+        >
+          <mat-icon>{{ sound.muted() ? 'volume_off' : 'volume_up' }}</mat-icon>
+        </button>
+        <button
+          matIconButton
+          type="button"
+          aria-label="Choose a diary"
+          matTooltip="Choose a diary"
+          (click)="pickTheme()"
+        >
+          <mat-icon>palette</mat-icon>
+        </button>
+        @if (!store.locked()) {
+          <button
+            matIconButton
+            type="button"
+            aria-label="Close and lock"
+            matTooltip="Close and lock"
+            (click)="lock()"
+          >
+            <mat-icon>lock</mat-icon>
+          </button>
+        }
+      }
+      <button
+        matIconButton
+        type="button"
+        aria-label="Next page"
+        matTooltip="Next page"
+        [disabled]="atEnd() && !atStart()"
+        [disabledInteractive]="true"
+        (click)="(atEnd() && !atStart()) || next()"
+      >
+        <mat-icon>arrow_forward</mat-icon>
+      </button>
+      @if (!drawing()) {
+        <button
+          matIconButton
+          type="button"
+          aria-label="Backup options"
+          matTooltip="Backup"
+          [matMenuTriggerFor]="more"
+        >
+          <mat-icon>more_vert</mat-icon>
+        </button>
+      }
+    </div>
+    <mat-menu #more="matMenu">
+      <button mat-menu-item type="button" (click)="backUp()">
+        <mat-icon>download</mat-icon>
+        <span>Download a backup</span>
+      </button>
+      <button mat-menu-item type="button" (click)="restore()">
+        <mat-icon>settings_backup_restore</mat-icon>
+        <span>Restore a backup</span>
+      </button>
+    </mat-menu>
+  </nav>
+
+  <p class="notice" role="status" [hidden]="!notice()">{{ notice() }}</p>
+
+  @if (store.damaged() && !store.locked() && !store.failed()) {
+    <p class="warning" role="alert">
+      Some entries are damaged and can’t be read ({{ store.damaged() }}). They have been kept in
+      this browser’s storage.
+    </p>
+  }
+  @if (store.failed()) {
+    <p class="warning" role="alert">
+      This browser is not saving your diary. Copy what you wrote before closing the page.
+    </p>
+  }
+}
