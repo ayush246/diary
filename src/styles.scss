@@ -19,3 +19,9 @@ html {
     )
   );
 }
+
+/* Photos and videos shown large. */
+.whole-window .mat-mdc-dialog-surface {
+  border-radius: 0;
+  overflow: hidden;
+}

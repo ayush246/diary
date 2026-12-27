@@ -8,6 +8,8 @@ import {
   PAGE_W,
   TEXT_LEFT,
 } from './layout';
+import type { Media } from './media';
+import { drawPrint } from './prints';
 import { dabsOf, drawDabs, Sketch } from './sketch';
 import { addGrain, COVER_H, COVER_W, createCanvas, OVERHANG, random } from './texture';
 import { Theme, THEMES } from './themes';
@@ -134,6 +136,9 @@ export function renderCover(theme: Theme, resolution: number): HTMLCanvasElement
 const REPLY_INK = 3;
 
 export class PagePainter {
+  /** Finds the picture of a photo or video. */
+  pictureOf: (media: Media) => ImageBitmap | null | undefined = () => undefined;
+
   private readonly blanks = new Map<string, HTMLCanvasElement>();
   private resolution = 1;
   private theme = THEMES[0];
@@ -205,6 +210,9 @@ export class PagePainter {
     ctx.drawImage(this.blank(face.kind === 'endpaper' ? 'endpaper' : 'paper', side), 0, 0);
     ctx.scale(this.resolution, this.resolution);
     if (face.kind !== 'page' || !layout) return;
+    for (const media of layout.media) {
+      if (media.page === face.page) drawPrint(ctx, media, this.pictureOf(media), this.inkFor());
+    }
     const written = layout.glyphs.filter(
       (glyph) => glyph.page === face.page && !pending?.has(glyph.key),
     );

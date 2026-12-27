@@ -23,7 +23,7 @@ describe('writing back', () => {
     expect(chooseModel([blind], true)).toBeUndefined();
     expect(chooseModel([{ ...see, name: 'eyes:cloud' }], true)).toBeUndefined();
     const day = { date: '2026-12-01', text: '' };
-    expect(promptFor([day], day.date, true)).toContain('drew the attached picture');
+    expect(promptFor([day], day.date, true)).toContain('put the attached pictures');
     expect(promptFor([day], day.date, true)).not.toContain('still empty');
   });
 

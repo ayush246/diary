@@ -106,6 +106,15 @@
     cursor: none;
     touch-action: none;
   }
+
+  &.arranging {
+    touch-action: none;
+  }
+
+  &.dropping {
+    outline: 4px dashed var(--mat-sys-primary);
+    outline-offset: -14px;
+  }
 }
 
 .page {

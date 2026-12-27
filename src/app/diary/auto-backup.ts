@@ -1,5 +1,6 @@
 import { computed, effect, inject, Injectable, signal, untracked } from '@angular/core';
 import { Backup, parseBackup } from './backup';
+import { mediaFile, mediaNameIn } from './backup-file';
 import { dateKey, DiaryStore } from './diary-store';
 
 /** Only some browsers can write to a folder, and TypeScript does not know these parts of it. */
@@ -46,8 +47,8 @@ export function outdated(names: string[], id: string): string[] {
   return mine.filter((name, i) => i >= DAILY && month(name) === month(mine[i - 1]));
 }
 
-async function fingerprint({ lock, entries }: Backup): Promise<string> {
-  const bytes = new TextEncoder().encode(JSON.stringify([lock, entries]));
+async function fingerprint({ lock, entries, media }: Backup): Promise<string> {
+  const bytes = new TextEncoder().encode(JSON.stringify([lock, entries, media]));
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
   return Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
@@ -161,7 +162,9 @@ export class AutoBackup {
         return this.state.set('on');
       }
       const file = `diary-${dateKey(new Date())}-${id}.json`;
-      await this.writeFile(folder, file, backup);
+      // Photos go first, so that a backup never refers to one that isn't there.
+      await this.writeMedia(folder, id, backup.media ?? []);
+      await this.writeFile(folder, file, JSON.stringify(backup));
       await this.remember({ id, folder, file, time, print });
       this.state.set('on');
       await this.tidy(folder, id).catch(() => {});
@@ -170,12 +173,33 @@ export class AutoBackup {
     }
   }
 
-  private async writeFile(folder: Folder, file: string, backup: Backup): Promise<void> {
+  /** Photos never change, so each is written once and shared by all backups. */
+  private async writeMedia(folder: Folder, id: string, names: string[]): Promise<void> {
+    const present = new Set(await this.filesIn(folder));
+    for (const name of names) {
+      const file = mediaFile(id, name);
+      if (present.has(file)) continue;
+      const bytes = await this.store.sealedMedia(name);
+      if (bytes) await this.writeFile(folder, file, bytes);
+    }
+  }
+
+  private async filesIn(folder: Folder): Promise<string[]> {
+    const names: string[] = [];
+    for await (const name of folder.keys()) names.push(name);
+    return names;
+  }
+
+  private async writeFile(
+    folder: Folder,
+    file: string,
+    content: string | Uint8Array<ArrayBuffer>,
+  ): Promise<void> {
     const handle = await folder.getFileHandle(file, { create: true });
     // The file is replaced only when this is closed, so a crash can't leave half a backup.
     const writable = await handle.createWritable();
     try {
-      await writable.write(JSON.stringify(backup));
+      await writable.write(content);
       await writable.close();
     } catch (error) {
       await writable.abort().catch(() => {});
@@ -185,33 +209,42 @@ export class AutoBackup {
 
   /**
    * Makes every backup hold a day only as it is stored now, or not at all if it is gone.
-   * Resolves to whether that worked for all of them.
+   * Photos with the given ids go too. Resolves to whether that worked for all of them.
    */
-  async purge(date: string): Promise<boolean> {
+  async purge(date: string, media: string[] = []): Promise<boolean> {
     const { name, record } = await this.store.recordOf(date);
-    const cleared = this.queue.then(() => this.clear(name, record).catch(() => false));
+    const cleared = this.queue.then(() => this.clear(name, record, media).catch(() => false));
     this.queue = cleared;
     const done = await cleared;
     await this.now();
     return done && this.state() === 'on';
   }
 
-  private async clear(name: string, record?: string): Promise<boolean> {
+  private async clear(name: string, record?: string, media: string[] = []): Promise<boolean> {
     const { folder, id } = this.settings() ?? {};
     if (!folder || !id) return false;
     if ((await folder.queryPermission({ mode: 'readwrite' })) !== 'granted') return false;
-    const files: string[] = [];
-    for await (const file of folder.keys()) if (isMine(file, id)) files.push(file);
+    const gone = new Set(media.flatMap((one) => [`${one}.f`, `${one}.p`]));
+    const files = await this.filesIn(folder);
     let all = true;
-    for (const file of files) {
+    for (const file of files.filter((one) => isMine(one, id))) {
       const content = await (await (await folder.getFileHandle(file)).getFile()).text();
       const backup = parseBackup(content);
       if (!backup) all = false;
-      else if (Object.hasOwn(backup.entries, name) && backup.entries[name] !== record) {
-        if (record) backup.entries[name] = record;
-        else delete backup.entries[name];
-        await this.writeFile(folder, file, backup);
+      else {
+        const before = JSON.stringify(backup);
+        if (Object.hasOwn(backup.entries, name)) {
+          if (record) backup.entries[name] = record;
+          else delete backup.entries[name];
+        }
+        backup.media = backup.media?.filter((one) => !gone.has(one));
+        const after = JSON.stringify(backup);
+        if (after !== before) await this.writeFile(folder, file, after);
       }
+    }
+    for (const name of gone) {
+      const file = mediaFile(id, name);
+      if (files.includes(file)) await folder.removeEntry(file);
     }
     return all;
   }
@@ -226,9 +259,21 @@ export class AutoBackup {
   }
 
   private async tidy(folder: Folder, id: string) {
-    const names: string[] = [];
-    for await (const name of folder.keys()) names.push(name);
-    for (const name of outdated(names, id)) await folder.removeEntry(name);
+    const names = await this.filesIn(folder);
+    const old = new Set(outdated(names, id));
+    for (const name of old) await folder.removeEntry(name);
+    // Photos that no remaining backup mentions are no longer needed.
+    const unsure = names.filter((name) => name.startsWith(`diary-media-${id}-`));
+    if (!unsure.length) return;
+    const used = new Set<string>();
+    for (const name of names.filter((one) => isMine(one, id) && !old.has(one))) {
+      const backup = parseBackup(await (await (await folder.getFileHandle(name)).getFile()).text());
+      if (!backup) return;
+      for (const one of backup.media ?? []) used.add(one);
+    }
+    for (const name of unsure) {
+      if (!used.has(mediaNameIn(name)!)) await folder.removeEntry(name);
+    }
   }
 
   private async remember(settings: Settings) {

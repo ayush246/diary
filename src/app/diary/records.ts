@@ -10,6 +10,9 @@ export const DAMAGED = 'diary.damaged.';
 /** Another version of a day that already has a record. Merged as soon as the diary is unlocked. */
 export const RIVAL = 'diary.rival.';
 
+/** The files of photos and videos, encrypted. */
+export const MEDIA = 'diary.media.';
+
 const STORE = 'records';
 
 const starting = (prefix: string) => IDBKeyRange.bound(prefix, `${prefix}\uffff`);
@@ -103,6 +106,13 @@ export class Records {
       result(store.getAll(starting(prefix)) as IDBRequest<string[]>),
     ]);
     return new Map(keys.map((key, i) => [String(key).slice(prefix.length), values[i]]));
+  }
+
+  /** The names that start with the prefix, without the prefix. */
+  async names(prefix: string): Promise<string[]> {
+    const store = (await this.open()).transaction(STORE).objectStore(STORE);
+    const keys = await result(store.getAllKeys(starting(prefix)));
+    return keys.map((key) => String(key).slice(prefix.length));
   }
 
   async count(prefix: string): Promise<number> {

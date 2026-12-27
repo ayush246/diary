@@ -112,7 +112,7 @@ describe('tearing out a page', () => {
 
   it('leaves the text alone when the page only has a drawing', () => {
     const entry = layOut('2026-12-01', 'words', undefined, [{ page: 1, ink: 0, path }]);
-    expect(withoutPage(entry, 1)).toEqual({ text: 'words', sketches: [] });
+    expect(withoutPage(entry, 1)).toEqual({ text: 'words', sketches: [], media: [] });
     expect(withoutPage(entry, 0).text).toBe('');
   });
 

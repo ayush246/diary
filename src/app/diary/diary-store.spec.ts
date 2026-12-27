@@ -2,6 +2,7 @@ import { TestBed } from '@angular/core/testing';
 import { IDBFactory, IDBKeyRange, IDBObjectStore } from 'fake-indexeddb';
 import { Backup, mergeTexts, parseBackup } from './backup';
 import { DiaryStore } from './diary-store';
+import type { Media } from './media';
 
 const PASSCODE = 'pear tree river';
 
@@ -80,7 +81,7 @@ describe('backups', () => {
     const store = browser();
     expect(await store.restore(backup, 'something else')).toBeNull();
     expect((await stored(store)).size).toBe(0);
-    expect(await store.restore(backup, PASSCODE)).toEqual({ days: 2, unreadable: 0 });
+    expect(await store.restore(backup, PASSCODE)).toEqual({ days: 2, unreadable: 0, missing: 0 });
     expect(await textsOf(store)).toEqual({
       '2026-12-01': 'one',
       '2026-12-02': 'two',
@@ -96,14 +97,14 @@ describe('backups', () => {
       { '2026-12-02': 'two and more', '2026-12-03': 'new' },
       'other words',
     );
-    expect(await store.restore(backup, PASSCODE)).toEqual({ days: 2, unreadable: 0 });
+    expect(await store.restore(backup, PASSCODE)).toEqual({ days: 2, unreadable: 0, missing: 0 });
     const expected = {
       '2026-12-01': 'one',
       '2026-12-02': 'two and more',
       '2026-12-03': 'new\n\nold',
     };
     expect(await textsOf(store)).toEqual(expected);
-    expect(await store.restore(backup, PASSCODE)).toEqual({ days: 0, unreadable: 0 });
+    expect(await store.restore(backup, PASSCODE)).toEqual({ days: 0, unreadable: 0, missing: 0 });
     store.lock();
     expect(await store.unlock('other words')).toBe(true);
   });
@@ -127,7 +128,7 @@ describe('backups', () => {
     store.lock();
     await store.records.write(new Map([['diary.lock', null]]));
     expect(await store.lockState()).toBe('broken');
-    expect(await store.restore(backup, PASSCODE)).toEqual({ days: 0, unreadable: 0 });
+    expect(await store.restore(backup, PASSCODE)).toEqual({ days: 0, unreadable: 0, missing: 0 });
     expect((await store.load()).get('2026-12-02')?.text).toBe('later');
   });
 
@@ -139,7 +140,7 @@ describe('backups', () => {
     const backup = throughFile(await store.backup());
     store.save({ date, text: 'words', sketches: [b, c] });
     await store.flush();
-    expect(await store.restore(backup, PASSCODE)).toEqual({ days: 1, unreadable: 0 });
+    expect(await store.restore(backup, PASSCODE)).toEqual({ days: 1, unreadable: 0, missing: 0 });
     expect((await store.load()).get(date)).toEqual({ date, text: 'words', sketches: [b, c, a] });
     store.save({ date, text: '', sketches: [] });
     await store.flush();
@@ -150,7 +151,11 @@ describe('backups', () => {
     const store = await diaryWith({ '2026-12-01': 'one', '2026-12-02': 'two' });
     const backup = throughFile(await store.backup());
     backup.entries[Object.keys(backup.entries)[0]] = 'AAAA.AAAA';
-    expect(await browser().restore(backup, PASSCODE)).toEqual({ days: 1, unreadable: 1 });
+    expect(await browser().restore(backup, PASSCODE)).toEqual({
+      days: 1,
+      unreadable: 1,
+      missing: 0,
+    });
   });
 
   it('rejects files that are not backups', async () => {
@@ -247,5 +252,79 @@ describe('storage', () => {
     store.save({ date: '2026-12-01', text: 'one more' });
     expect(await store.flush()).toBe(true);
     expect(await textsOf(store)).toEqual({ '2026-12-01': 'one more' });
+  });
+});
+
+describe('photos and videos', () => {
+  const id = 'ab'.repeat(16);
+  const files = { f: new Uint8Array([1, 2, 3, 4]), p: new Uint8Array([5, 6]) };
+  const media: Media = {
+    id,
+    kind: 'photo',
+    type: 'image/jpeg',
+    previewType: 'image/jpeg',
+    page: 0,
+    x: 300,
+    y: 300,
+    width: 200,
+    aspect: 1,
+    angle: 0,
+    style: 'tape',
+  };
+  const withPhoto = async () => {
+    const store = await diaryWith({});
+    await store.addMedia(id, files);
+    store.save({ date: '2026-12-26', text: '', media: [media] });
+    await store.flush();
+    return store;
+  };
+
+  it('are stored encrypted and come back', async () => {
+    const store = await withPhoto();
+    expect((await store.load()).get('2026-12-26')?.media).toEqual([media]);
+    expect(await store.readMedia(id, 'f')).toEqual(files.f);
+    const sealed = await store.sealedMedia(`${id}.f`);
+    expect(sealed!.length).toBeGreaterThan(files.f.length);
+    expect(await store.readMedia('cd'.repeat(16), 'f')).toBeNull();
+  });
+
+  it('are refused while the diary is locked', async () => {
+    const store = await withPhoto();
+    store.lock();
+    await expect(store.addMedia('cd'.repeat(16), files)).rejects.toThrow();
+    expect(await store.readMedia(id, 'f')).toBeNull();
+  });
+
+  it('are gone once dropped', async () => {
+    const store = await withPhoto();
+    await store.dropMedia([id]);
+    expect(await store.sealedMedia(`${id}.f`)).toBeNull();
+    expect(await store.sealedMedia(`${id}.p`)).toBeNull();
+  });
+
+  it('are cleared out a day after they left the pages, and not before', async () => {
+    const store = await withPhoto();
+    store.save({ date: '2026-12-26', text: 'No photo' });
+    await store.flush();
+    await store.load();
+    expect(await store.readMedia(id, 'f')).toEqual(files.f);
+    const now = Date.now();
+    vi.spyOn(Date, 'now').mockReturnValue(now + 25 * 3_600_000);
+    await store.load();
+    expect(await store.readMedia(id, 'f')).toBeNull();
+  });
+
+  it('move to a diary with another passcode, and missing files are counted', async () => {
+    const from = await withPhoto();
+    const backup = throughFile(await from.backup());
+    const kept = new Map<string, Uint8Array<ArrayBuffer> | null>();
+    for (const name of backup.media!) kept.set(name, await from.sealedMedia(name));
+
+    const target = await diaryWith({ '2026-12-20': 'Mine' }, 'another passcode');
+    expect(await target.restore(backup, PASSCODE)).toMatchObject({ missing: 1 });
+    const restored = await target.restore(backup, PASSCODE, async (name) => kept.get(name) ?? null);
+    expect(restored).toMatchObject({ missing: 0 });
+    expect(await target.readMedia(id, 'f')).toEqual(files.f);
+    expect(await target.readMedia(id, 'p')).toEqual(files.p);
   });
 });

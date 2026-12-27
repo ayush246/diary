@@ -1,6 +1,7 @@
 import { computed, Injectable, signal } from '@angular/core';
 import { Backup, mergeEntries } from './backup';
-import { Changes, DAMAGED, LOCK, Records, RIVAL, SEALED } from './records';
+import type { MediaSource } from './backup-file';
+import { Changes, DAMAGED, LOCK, MEDIA, Records, RIVAL, SEALED } from './records';
 import { Entry, Lock, Vault } from './vault';
 
 /** Entries written before the diary had a lock. */
@@ -23,6 +24,19 @@ export interface Restored {
   days: number;
   /** Records in the backup that could not be read. */
   unreadable: number;
+  /** Photos and videos whose files were not with the backup. */
+  missing: number;
+}
+
+/** A photo or video as it is stored: in full, and small enough to paint on a page. */
+export type Part = 'f' | 'p';
+
+/** Files that no day refers to are only cleared out once they are this old. */
+const LEFTOVER_AGE = 24 * 3600_000;
+
+interface StoredFile {
+  added: number;
+  bytes: Uint8Array<ArrayBuffer>;
 }
 
 function readLock(stored: string | undefined): Lock | null {
@@ -143,7 +157,54 @@ export class DiaryStore {
     }
     this.damaged.set(await this.records.count(DAMAGED));
     await this.sealPlainEntries(vault, entries);
+    // While some days can't be read, nobody knows which files they need.
+    if (!this.damaged()) await this.clearLeftovers(entries).catch(() => {});
     return entries;
+  }
+
+  // ---- Photos and videos ----
+
+  /** Encrypts and stores the files of a photo or video. Throws when there is no room. */
+  async addMedia(id: string, files: Record<Part, Uint8Array<ArrayBuffer>>): Promise<void> {
+    const vault = this.vault();
+    if (!vault) throw new Error('The diary is locked');
+    const added = Date.now();
+    const changes: Changes = new Map();
+    for (const part of ['f', 'p'] as const) {
+      const name = `${id}.${part}`;
+      changes.set(MEDIA + name, { added, bytes: await vault.sealFile(name, files[part]) });
+    }
+    await this.records.write(changes, 'strict');
+  }
+
+  /** Resolves to null when the file is missing or damaged. */
+  async readMedia(id: string, part: Part): Promise<Uint8Array<ArrayBuffer> | null> {
+    const vault = this.vault();
+    const name = `${id}.${part}`;
+    const record = await this.sealedMedia(name);
+    if (!vault || !record) return null;
+    return vault.unsealFile(name, record).catch(() => null);
+  }
+
+  /** A file as it is stored, still encrypted. */
+  readonly sealedMedia: MediaSource = async (name) =>
+    (await this.records.get<StoredFile>(MEDIA + name))?.bytes ?? null;
+
+  async dropMedia(ids: string[]): Promise<void> {
+    const names = ids.flatMap((id) => [`${MEDIA}${id}.f`, `${MEDIA}${id}.p`]);
+    await this.records.write(new Map(names.map((name) => [name, null])));
+  }
+
+  private async clearLeftovers(entries: Map<string, Entry>) {
+    const used = new Set([...entries.values()].flatMap(({ media }) => media?.map(({ id }) => id)));
+    const changes: Changes = new Map();
+    for (const name of await this.records.names(MEDIA)) {
+      if (used.has(name.split('.')[0])) continue;
+      // It may have been added just now, in another tab.
+      const file = await this.records.get<StoredFile>(MEDIA + name);
+      if (file && Date.now() - file.added > LEFTOVER_AGE) changes.set(MEDIA + name, null);
+    }
+    await this.records.write(changes);
   }
 
   /** The whole diary, still encrypted. The diary must be unlocked, or older entries could be missed. */
@@ -152,7 +213,16 @@ export class DiaryStore {
     const lock = await this.storedLock();
     if (!lock) return null;
     const entries = Object.fromEntries(await this.records.all(SEALED));
-    return { format: 'diary-backup', version: 1, created: new Date().toISOString(), lock, entries };
+    const media = await this.records.names(MEDIA);
+    const created = new Date().toISOString();
+    return {
+      format: 'diary-backup',
+      version: 1,
+      created,
+      lock,
+      entries,
+      ...(media.length ? { media } : {}),
+    };
   }
 
   /**
@@ -160,10 +230,14 @@ export class DiaryStore {
    * lock is taken over and the diary is unlocked. Returns null when the passcode is wrong, and
    * throws when the browser cannot store the result.
    */
-  async restore(backup: Backup, passcode: string): Promise<Restored | null> {
+  async restore(
+    backup: Backup,
+    passcode: string,
+    media: MediaSource = async () => null,
+  ): Promise<Restored | null> {
     const source = await Vault.open(backup.lock, passcode);
     if (!source) return null;
-    const restored: Restored = { days: 0, unreadable: 0 };
+    const restored: Restored = { days: 0, unreadable: 0, missing: 0 };
     const entries: Entry[] = [];
     for (const [name, record] of Object.entries(backup.entries)) {
       try {
@@ -188,10 +262,50 @@ export class DiaryStore {
       changes.set(SEALED + name, await target.seal(name, merged));
       restored.days++;
     }
-    await this.records.write(changes, 'strict');
+    const added = await this.restoreMedia(source, target, entries, media, restored);
+    try {
+      await this.records.write(changes, 'strict');
+    } catch (error) {
+      await this.records.write(new Map(added.map((key) => [key, null]))).catch(() => {});
+      throw error;
+    }
     this.saves.update((saves) => saves + 1);
     if (adopting) this.vault.set(source);
     return restored;
+  }
+
+  /** Brings back files that are not here yet, one by one. Returns what was added. */
+  private async restoreMedia(
+    source: Vault,
+    target: Vault,
+    entries: Entry[],
+    media: MediaSource,
+    restored: Restored,
+  ): Promise<string[]> {
+    const present = new Set(await this.records.names(MEDIA));
+    const added: string[] = [];
+    try {
+      for (const { id } of entries.flatMap((entry) => entry.media ?? [])) {
+        let complete = true;
+        for (const name of [`${id}.f`, `${id}.p`]) {
+          if (present.has(name)) continue;
+          const sealed = await media(name);
+          const bytes = sealed && (await source.unsealFile(name, sealed).catch(() => null));
+          if (!bytes) {
+            complete = false;
+            continue;
+          }
+          const file = { added: Date.now(), bytes: await target.sealFile(name, bytes) };
+          await this.records.write(new Map([[MEDIA + name, file]]));
+          added.push(MEDIA + name);
+        }
+        if (!complete) restored.missing++;
+      }
+    } catch (error) {
+      await this.records.write(new Map(added.map((key) => [key, null]))).catch(() => {});
+      throw error;
+    }
+    return added;
   }
 
   /** Encrypts entries from before the lock, removing each only once its copy reads back. */
@@ -248,7 +362,7 @@ export class DiaryStore {
       const changes: Changes = new Map();
       for (const [date, entry] of batch) {
         const name = await vault.nameOf(date);
-        const written = entry.text || entry.sketches?.length;
+        const written = entry.text || entry.sketches?.length || entry.media?.length;
         changes.set(SEALED + name, written ? await vault.seal(name, entry) : null);
       }
       await this.records.write(changes);

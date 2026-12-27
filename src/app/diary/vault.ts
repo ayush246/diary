@@ -3,6 +3,7 @@
  * wrapped form, encrypted with a key stretched from the passcode, so the passcode can change
  * without encrypting every entry again.
  */
+import type { Media } from './media';
 import type { Sketch } from './sketch';
 
 type Bytes = Uint8Array<ArrayBuffer>;
@@ -21,6 +22,8 @@ export interface Entry {
   text: string;
   /** Left out when nothing was drawn. */
   sketches?: Sketch[];
+  /** Left out when there are no photos or videos. */
+  media?: Media[];
 }
 
 const ITERATIONS = 600_000;
@@ -160,6 +163,27 @@ export class Vault {
       plain,
     );
     return `${toBase64(iv)}.${toBase64(new Uint8Array(sealed))}`;
+  }
+
+  /** Encrypts a file. The result starts with the random part of the encryption. */
+  async sealFile(name: string, bytes: Bytes): Promise<Bytes> {
+    const iv = randomBytes(12);
+    const options = { name: 'AES-GCM', iv, additionalData: utf8(name) };
+    const sealed = await crypto.subtle.encrypt(options, this.cipher, bytes);
+    const record = new Uint8Array(iv.length + sealed.byteLength);
+    record.set(iv);
+    record.set(new Uint8Array(sealed), iv.length);
+    return record;
+  }
+
+  /** Throws when the file is damaged or was given another name. */
+  async unsealFile(name: string, record: Bytes): Promise<Bytes> {
+    const options = {
+      name: 'AES-GCM',
+      iv: record.subarray(0, 12),
+      additionalData: utf8(name),
+    };
+    return new Uint8Array(await crypto.subtle.decrypt(options, this.cipher, record.subarray(12)));
   }
 
   /** Throws when the record is damaged or was moved from another name. */

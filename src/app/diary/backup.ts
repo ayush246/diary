@@ -1,3 +1,4 @@
+import { mergeMedia } from './media';
 import { mergeSketches } from './sketch';
 import type { Entry, Lock } from './vault';
 
@@ -8,6 +9,10 @@ export interface Backup {
   created: string;
   lock: Lock;
   entries: Record<string, string>;
+  /** Names of the photo and video files that belong to it. */
+  media?: string[];
+  /** How long those files are, when they are part of the same file. */
+  sizes?: number[];
 }
 
 const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
@@ -35,7 +40,17 @@ export function parseBackup(content: string): Backup | null {
   const validEntries = Object.entries(entries).every(
     ([name, record]) => /^[0-9a-f]{32}$/.test(name) && typeof record === 'string',
   );
-  return validEntries ? (data as Backup) : null;
+  const { media, sizes } = data;
+  const validMedia =
+    media === undefined ||
+    (Array.isArray(media) &&
+      media.every((name) => typeof name === 'string' && /^[0-9a-f]{32}\.[fp]$/.test(name)));
+  const validSizes =
+    sizes === undefined ||
+    (Array.isArray(sizes) &&
+      sizes.length === media?.length &&
+      sizes.every((size) => Number.isSafeInteger(size) && size >= 0));
+  return validEntries && validMedia && validSizes ? (data as Backup) : null;
 }
 
 /** Combines two versions of a day without losing words from either. */
@@ -49,6 +64,16 @@ export function mergeTexts(current: string, restored: string): string {
 export function mergeEntries(current: Entry, other: Entry): Entry {
   const text = mergeTexts(current.text, other.text);
   const sketches = mergeSketches(current.sketches ?? [], other.sketches ?? []);
-  if (text === current.text && sketches.length === (current.sketches?.length ?? 0)) return current;
-  return { date: current.date, text, ...(sketches.length ? { sketches } : {}) };
+  const media = mergeMedia(current.media ?? [], other.media ?? []);
+  const same =
+    text === current.text &&
+    sketches.length === (current.sketches?.length ?? 0) &&
+    media.length === (current.media?.length ?? 0);
+  if (same) return current;
+  return {
+    date: current.date,
+    text,
+    ...(sketches.length ? { sketches } : {}),
+    ...(media.length ? { media } : {}),
+  };
 }

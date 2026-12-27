@@ -1,14 +1,16 @@
 import { clustersOf, REPLY_MARK, Shape, shapeOf } from './hand';
+import { Media, obstaclesOn } from './media';
 import type { Sketch } from './sketch';
 
-/** Page geometry, in the book's own units. The whole book is scaled to fit the window. */
-export const PAGE_W = 560;
-export const PAGE_H = 780;
+export { PAGE_H, PAGE_W } from './page-size';
 export const LINE_H = 31;
 export const FIRST_BASELINE = 84;
 export const LAST_LINE = 20;
 export const TEXT_LEFT = 70;
 export const TEXT_RIGHT = 516;
+
+/** Beside a photo, a gap narrower than this is left empty. */
+const NARROWEST = 125;
 
 const BODY_LINE = 2;
 const BODY_SCALE = 0.0285;
@@ -45,14 +47,15 @@ export interface EntryLayout {
   byKey: Map<number, Glyph>;
   rows: Row[];
   sketches: Sketch[];
+  media: Media[];
   pages: number;
 }
 
+/** What the owner put on the pages of a day. */
+export type Content = Pick<EntryLayout, 'text' | 'sketches' | 'media'>;
+
 /** What stays of a day when one of its pages is torn out. */
-export function withoutPage(
-  entry: EntryLayout,
-  page: number,
-): { text: string; sketches: Sketch[] } {
+export function withoutPage(entry: EntryLayout, page: number): Content {
   const gone = entry.glyphs.filter((glyph) => glyph.key >= 0 && glyph.page === page);
   let text = entry.text;
   if (gone.length) {
@@ -68,10 +71,11 @@ export function withoutPage(
     if (before && after && !before.endsWith('\n')) before += '\n';
     text = before + after;
   }
-  const sketches = entry.sketches
-    .filter((sketch) => sketch.page !== page)
-    .map((sketch) => (sketch.page > page ? { ...sketch, page: sketch.page - 1 } : sketch));
-  return { text, sketches };
+  const others = <T extends { page: number }>(all: T[]) =>
+    all
+      .filter((one) => one.page !== page)
+      .map((one) => (one.page > page ? { ...one, page: one.page - 1 } : one));
+  return { text, sketches: others(entry.sketches), media: others(entry.media) };
 }
 
 export interface CaretSpot {
@@ -92,11 +96,34 @@ export function headingFor(date: string): string {
   return `${part({ weekday: 'long' })}, ${day} ${part({ month: 'long' })} ${year}`;
 }
 
+/** Finds the widest free stretch of each line, given the photos on the pages. */
+function spansAround(media: Media[]) {
+  const cache = new Map<number, ReturnType<typeof obstaclesOn>>();
+  return (page: number, line: number): { left: number; right: number } | null => {
+    let boxes = cache.get(page);
+    if (!boxes) cache.set(page, (boxes = obstaclesOn(media, page)));
+    const baseline = baselineOf(line);
+    const beside = boxes
+      .filter(({ y, height }) => y < baseline + 7 && y + height > baseline - 19)
+      .sort((a, b) => a.x - b.x);
+    if (!beside.length) return { left: TEXT_LEFT, right: TEXT_RIGHT };
+    let best = { left: 0, right: 0 };
+    let left = TEXT_LEFT;
+    for (const { x, width } of [...beside, { x: TEXT_RIGHT, width: 0 }]) {
+      const right = Math.min(x, TEXT_RIGHT);
+      if (right - left > best.right - best.left) best = { left, right };
+      left = Math.max(left, x + width);
+    }
+    return best.right - best.left >= NARROWEST ? best : null;
+  };
+}
+
 export function layOut(
   date: string,
   text: string,
   measure: Measure = () => FALLBACK_ADVANCE,
   sketches: Sketch[] = [],
+  media: Media[] = [],
 ): EntryLayout {
   const glyphs: Glyph[] = [];
   const heading = Array.from(headingFor(date));
@@ -121,14 +148,29 @@ export function layOut(
   let page = 0;
   let line = BODY_LINE;
   let wordStart = glyphs.length;
-  x = TEXT_LEFT;
-  const newLine = () => {
-    x = TEXT_LEFT;
-    if (++line > LAST_LINE) {
-      line = 0;
-      page++;
+  const spanOf = spansAround(media);
+  let span = { left: TEXT_LEFT, right: TEXT_RIGHT };
+  /** Goes on to the next line with enough room for a word. */
+  const settle = (need = 0) => {
+    for (;;) {
+      if (line > LAST_LINE) {
+        line = 0;
+        page++;
+      }
+      const free = spanOf(page, line);
+      if (free && free.right - free.left >= Math.min(need, TEXT_RIGHT - TEXT_LEFT)) {
+        span = free;
+        x = free.left;
+        return;
+      }
+      line++;
     }
   };
+  const newLine = (need?: number) => {
+    line++;
+    settle(need);
+  };
+  settle();
 
   let offset = 0;
   let reply = false;
@@ -139,11 +181,12 @@ export function layOut(
     const shape = shapeOf(cluster);
     const width = (shape?.advance ?? measure(cluster)) * BODY_SCALE;
     const blank = /^\s$/.test(cluster);
-    if (!blank && x + width > TEXT_RIGHT) {
+    if (!blank && x + width > span.right) {
       const word = glyphs.slice(wordStart);
-      newLine();
+      const carried = word.length > 0 && word[0].x > span.left;
+      newLine(carried ? word.reduce((sum, glyph) => sum + glyph.width, width) : width);
       // Carry the unfinished word over, unless it already fills a line by itself.
-      if (word.length && word[0].x > TEXT_LEFT) {
+      if (carried) {
         for (const glyph of word) {
           glyph.page = page;
           glyph.line = line;
@@ -175,13 +218,14 @@ export function layOut(
 
   const rows: Row[] = [];
   const addStop = (stop: { page: number; line: number; x: number }, at: number) => {
+    const right = spanOf(stop.page, stop.line)?.right ?? TEXT_RIGHT;
     let row = rows.at(-1);
     if (!row || row.page !== stop.page || row.line !== stop.line) {
       row = { page: stop.page, line: stop.line, y: baselineOf(stop.line), stops: [] };
       rows.push(row);
     }
     // Spaces may hang past the margin, but the caret should not.
-    row.stops.push({ offset: at, x: Math.min(stop.x, TEXT_RIGHT + 8) });
+    row.stops.push({ offset: at, x: Math.min(stop.x, right + 8) });
   };
   for (const glyph of glyphs) if (glyph.key >= 0) addStop(glyph, glyph.key);
   addStop({ page, line, x }, text.length);
@@ -193,8 +237,9 @@ export function layOut(
     byKey: new Map(glyphs.map((glyph) => [glyph.key, glyph])),
     rows,
     sketches,
+    media,
     // A page that was drawn on stays, even when the text no longer reaches it.
-    pages: sketches.reduce((pages, sketch) => Math.max(pages, sketch.page + 1), page + 1),
+    pages: [...sketches, ...media].reduce((pages, one) => Math.max(pages, one.page + 1), page + 1),
   };
 }
 

@@ -18,6 +18,10 @@ import { MatIconModule } from '@angular/material/icon';
 import { MatMenuModule } from '@angular/material/menu';
 import { MatTooltipModule } from '@angular/material/tooltip';
 import { firstValueFrom } from 'rxjs';
+import { boundsOf as reachOf, covers, findRoom, fitted, Media } from './media';
+import { MediaShelf } from './media-shelf';
+import { MediaTools } from './media-tools';
+import type { Shown } from './media-viewer';
 import { AutoBackup } from './auto-backup';
 import type { DiscardAnswer, DiscardChoices } from './discard-dialog';
 import { Companion, CompanionError, PREFERRED_MODEL, Trouble } from './companion';
@@ -38,6 +42,7 @@ import {
 import {
   caretAt,
   CaretMove,
+  Content,
   EntryLayout,
   Glyph,
   headingFor,
@@ -92,7 +97,20 @@ interface Change {
   after: Sketch[];
 }
 
-const hasContent = (entry: EntryLayout) => !!entry.text || entry.sketches.length > 0;
+const hasContent = (entry: Content) =>
+  !!entry.text || entry.sketches.length > 0 || entry.media.length > 0;
+
+/** A photo being moved over the pages. */
+interface Move {
+  pointer: number;
+  id: string;
+  date: string;
+  /** From the pointer to the middle of the photo. */
+  dx: number;
+  dy: number;
+  from: PenPoint;
+  moved: boolean;
+}
 
 const TROUBLE: Record<Trouble, string> = {
   offline: 'The diary can’t write back, because Ollama isn’t running. Start it and ask again.',
@@ -134,7 +152,7 @@ interface Writing {
 
 @Component({
   selector: 'app-diary-book',
-  imports: [MatButtonModule, MatIconModule, MatMenuModule, MatTooltipModule],
+  imports: [MatButtonModule, MatIconModule, MatMenuModule, MatTooltipModule, MediaTools],
   templateUrl: './diary-book.html',
   styleUrl: './diary-book.scss',
   changeDetection: ChangeDetectionStrategy.OnPush,
@@ -149,6 +167,10 @@ interface Writing {
     '(document:input)': 'touched()',
     '(document:visibilitychange)': 'visibilityChanged()',
     '(document:keydown)': 'documentKey($event)',
+    '(document:dragover)': 'filesOver($event)',
+    '(document:dragleave)': 'dropping.set(false)',
+    '(document:drop)': 'filesDropped($event)',
+    '(document:paste)': 'filesPasted($event)',
   },
 })
 export class DiaryBook {
@@ -157,6 +179,7 @@ export class DiaryBook {
   protected readonly autoBackup = inject(AutoBackup);
   protected readonly sound = inject(DiarySound);
   protected readonly themes = inject(DiaryThemes);
+  private readonly shelf = inject(MediaShelf);
   private readonly dialog = inject(MatDialog);
   private readonly injector = inject(Injector);
 
@@ -306,7 +329,26 @@ export class DiaryBook {
   /** Ends the show of a page being destroyed. */
   private lettingGo?: AbortController;
   /** The last drawing of each day that the diary has replied to. */
-  private readonly seen = new Map<string, Sketch>();
+  private readonly seen = new Map<string, string>();
+  /** The photo that has handles around it. */
+  protected readonly chosen = signal('');
+  private move: Move | null = null;
+  private moveFrame = 0;
+  /** Set while files are held over the diary. */
+  protected readonly dropping = signal(false);
+  protected readonly noticeAction = signal<{ label: string; run: () => void } | null>(null);
+  protected readonly chosenPlace = computed(() => {
+    if (!this.chosen() || this.turning() || this.drawing()) return null;
+    for (const entry of this.entries()) {
+      const media = entry.media.find(({ id }) => id === this.chosen());
+      if (!media) continue;
+      const place = this.place(entry, media);
+      if (place.spread !== this.spread()) return null;
+      const { y, height } = reachOf(media);
+      return { ...place, media, date: entry.date, above: y + height > PAGE_H - 110 };
+    }
+    return null;
+  });
   protected readonly plotting = signal(false);
   private drawnUnder?: HTMLCanvasElement;
   private drawFrame = 0;
@@ -351,7 +393,27 @@ export class DiaryBook {
     untracked(() => this.reportAutoBackup());
   });
 
+  /** Paints photos once they have been decrypted, and has those of the next pages ready. */
+  private readonly developed = effect(() => {
+    this.shelf.arrived();
+    untracked(() => {
+      if (this.ready() && !this.turning() && !this.drawn) this.paintSpread();
+    });
+  });
+  private readonly prepare = effect(() => {
+    const spread = this.spread();
+    const starts = this.starts();
+    if (!spread || this.store.locked()) return;
+    for (const entry of this.entries()) {
+      for (const media of entry.media) {
+        const at = Math.ceil((starts.get(entry.date)! + media.page) / 2);
+        if (Math.abs(at - spread) <= 1) untracked(() => this.shelf.preview(media));
+      }
+    }
+  });
+
   private start() {
+    this.painter.pictureOf = (media) => this.shelf.preview(media);
     const today = dateKey(new Date());
     this.today.set(today);
     this.entries.set([layOut(today, '', measureFallback)]);
@@ -513,7 +575,9 @@ export class DiaryBook {
     this.entries.set(
       [...saved.values()]
         .sort((a, b) => (a.date < b.date ? -1 : 1))
-        .map(({ date, text, sketches }) => layOut(date, text, measureFallback, sketches)),
+        .map(({ date, text, sketches, media }) =>
+          layOut(date, text, measureFallback, sketches, media),
+        ),
     );
     this.undoable.set([]);
     this.redoable.set([]);
@@ -525,12 +589,11 @@ export class DiaryBook {
     if (!(await this.unlock())) return;
     const backup = await this.store.backup().catch(() => null);
     if (backup) {
-      const url = URL.createObjectURL(
-        new Blob([JSON.stringify(backup)], { type: 'application/json' }),
-      );
+      const { packBackup } = await import('./backup-file');
+      const url = URL.createObjectURL(await packBackup(backup, this.store.sealedMedia));
       const link = document.createElement('a');
       link.href = url;
-      link.download = `diary-backup-${dateKey(new Date())}.json`;
+      link.download = `diary-backup-${dateKey(new Date())}.${backup.media ? 'diary' : 'json'}`;
       link.click();
       setTimeout(() => URL.revokeObjectURL(url), 60_000);
       const days = Object.keys(backup.entries).length;
@@ -583,7 +646,13 @@ export class DiaryBook {
     return firstValueFrom(dialog.afterClosed());
   }
 
-  private reportRestored({ days, unreadable }: Restored) {
+  private reportRestored({ days, unreadable, missing }: Restored) {
+    if (missing) {
+      return this.notify(
+        `Restored, but ${missing} ${missing === 1 ? 'photo or video was' : 'photos or videos were'} not in the backup. If it is an automatic backup, restore again and choose its whole folder.`,
+        15_000,
+      );
+    }
     const found = days
       ? `Restored ${days} ${days === 1 ? 'day' : 'days'}.`
       : 'Everything in that backup was already here.';
@@ -592,11 +661,19 @@ export class DiaryBook {
     );
   }
 
-  private notify(message: string, duration = 7000) {
+  private notify(
+    message: string,
+    duration = 7000,
+    action: { label: string; run: () => void } | null = null,
+  ) {
+    this.noticeAction.set(action);
     this.notice.set(message);
     clearTimeout(this.noticeTimer);
     if (duration < Infinity) {
-      this.noticeTimer = setTimeout(() => this.notice.set(''), duration);
+      this.noticeTimer = setTimeout(() => {
+        this.notice.set('');
+        this.noticeAction.set(null);
+      }, duration);
     }
   }
 
@@ -618,6 +695,9 @@ export class DiaryBook {
     this.companion.cancel();
     this.lettingGo?.abort();
     this.seen.clear();
+    this.chosen.set('');
+    this.move = null;
+    this.noticeAction.set(null);
     this.sealing = true;
     this.paper()?.nativeElement.blur();
     try {
@@ -631,6 +711,7 @@ export class DiaryBook {
       this.stopDrawing();
       this.undoable.set([]);
       this.redoable.set([]);
+      this.shelf.clear();
       this.drawnUnder = undefined;
       this.activeDate.set('');
       this.selection.set([0, 0]);
@@ -670,6 +751,7 @@ export class DiaryBook {
   }
 
   private leaf(direction: 1 | -1) {
+    this.chosen.set('');
     this.stopFollowing();
     if (this.single() && !this.turning()) {
       const ahead: Side = direction === 1 ? 'right' : 'left';
@@ -834,7 +916,8 @@ export class DiaryBook {
     this.sound.wake();
     this.follow = true;
     this.goalX = null;
-    const after = layOut(before.date, paper.value, measureFallback, before.sketches);
+    const after = layOut(before.date, paper.value, measureFallback, before.sketches, before.media);
+    this.chosen.set('');
     const revision = revise(before, after, this.pending);
     this.pending = revision.pending;
 
@@ -882,16 +965,24 @@ export class DiaryBook {
     const asked = entry.text;
     const { ownDrawings, picturesOf } = await import('./look');
     const drawing = ownDrawings(entry.sketches).at(-1);
-    const fresh = !!drawing && this.seen.get(entry.date) !== drawing;
-    if (aboutDrawing && !drawing) {
-      return this.notify('Draw something first, and the diary will take a look.');
+    const visible = `${drawing?.path ?? ''} ${entry.media.map(({ id }) => id).join(' ')}`.trim();
+    const fresh = !!visible && this.seen.get(entry.date) !== visible;
+    if (aboutDrawing && !visible) {
+      return this.notify('Draw something or add a photo first, and the diary will take a look.');
     }
     const answered = asked.trimEnd().split('\n').at(-1)!.startsWith(REPLY_MARK);
     if (answered && !fresh && !aboutDrawing) {
       return this.notify('Write something first, and the diary will answer.');
     }
-    // A drawing is looked at once, unless the question is about it.
+    // Pictures are looked at once, unless the question is about them.
     const images = fresh || aboutDrawing ? picturesOf(entry.sketches) : [];
+    if (fresh || aboutDrawing) {
+      for (const media of entry.media.slice(-2)) {
+        const picture = await this.shelf.forModel(media).catch(() => null);
+        if (picture) images.push(picture);
+      }
+      if (this.store.locked() || this.active() !== entry) return;
+    }
     this.stopDrawing();
     this.focusPaper();
     const message = images.length ? 'The diary is looking…' : 'The diary is thinking…';
@@ -899,7 +990,7 @@ export class DiaryBook {
       this.companion.reply(this.entries(), entry.date, images),
     );
     if (!reply) return;
-    if (images.length) this.seen.set(entry.date, drawing!);
+    if (images.length) this.seen.set(entry.date, visible);
     this.insertReply(asked, reply);
   }
 
@@ -965,7 +1056,7 @@ export class DiaryBook {
       kind === 'sketch' &&
       last.page === entry.pages - 1 &&
       last.y < STRIP_TOP - 25 &&
-      !entry.sketches.some(({ page }) => page === last.page);
+      ![...entry.sketches, ...entry.media].some(({ page }) => page === last.page);
     const page = under ? last.page : entry.pages;
     const top = under ? STRIP_TOP : kind === 'sketch' ? 90 : 36;
     await this.drawPicture(date, page, compose(kind, plan, page, top, days));
@@ -1124,6 +1215,8 @@ export class DiaryBook {
     }
     if (event.ctrlKey || event.metaKey) return;
     const target = event.target as HTMLElement;
+    if (target.closest('app-media-tools input')) return;
+    if (this.chosen() && !target.closest('textarea') && this.chosenKey(event)) return;
     // A toolbar button keeps the focus after a click, but letters are still meant for the page.
     const letter = event.key.length === 1 && event.key !== ' ' && !!this.spread();
     if (target.closest('textarea') || (target.closest('button') && !letter)) return;
@@ -1158,7 +1251,7 @@ export class DiaryBook {
       const entry = this.entries().find((one) => one.date === date)!;
       const day = headingFor(date);
       const used =
-        entry.sketches.some((sketch) => sketch.page === page) ||
+        [...entry.sketches, ...entry.media].some((one) => one.page === page) ||
         entry.glyphs.some((glyph) => glyph.key >= 0 && glyph.page === page && glyph.cluster.trim());
       const several = entry.pages > 1;
       if (used) {
@@ -1200,11 +1293,14 @@ export class DiaryBook {
     );
     const canvas = (side === 'left' ? this.leftCanvas() : this.rightCanvas())!.nativeElement;
     const { x, y, width, height } = canvas.getBoundingClientRect();
-    await this.remove(entry, whole ? { text: '', sketches: [] } : withoutPage(entry, page));
+    const left = whole ? { text: '', sketches: [], media: [] } : withoutPage(entry, page);
+    await this.remove(entry, left);
+    const files = entry.media.map(({ id }) => id);
+    const lost = files.filter((id) => !left.media.some((one) => one.id === id));
 
     const show = (this.lettingGo = new AbortController());
     const [gone] = await Promise.all([
-      this.forget(date, answer.purge),
+      this.forget(date, lost, answer.purge),
       letGo(answer.way, { image, x, y, width, height }, this.sound, show.signal),
     ]);
     if (this.store.locked()) return;
@@ -1235,9 +1331,11 @@ export class DiaryBook {
   }
 
   /** Takes content out of the book, along with every way of undoing that. */
-  private async remove(entry: EntryLayout, left: { text: string; sketches: Sketch[] }) {
+  private async remove(entry: EntryLayout, left: Content) {
     const { date } = entry;
-    const after = layOut(date, left.text, measureFallback, left.sketches);
+    const after = layOut(date, left.text, measureFallback, left.sketches, left.media);
+    this.chosen.set('');
+    this.noticeAction.set(null);
     const kept = (changes: Change[]) => changes.filter((change) => change.date !== date);
     this.undoable.update(kept);
     this.redoable.update(kept);
@@ -1264,16 +1362,20 @@ export class DiaryBook {
   }
 
   /** Resolves to whether nothing of what was removed is left, as far as was asked. */
-  private async forget(date: string, purge: boolean): Promise<boolean> {
+  private async forget(date: string, files: string[], purge: boolean): Promise<boolean> {
     if (!(await this.store.flush())) return false;
+    await this.store.dropMedia(files);
     if (!purge) return true;
-    return this.autoBackup.purge(date).catch(() => false);
+    return this.autoBackup.purge(date, files).catch(() => false);
   }
 
   // ---- Pointer ----
 
-  private spotUnder(event: PointerEvent) {
-    const box = (event.currentTarget as HTMLElement).getBoundingClientRect();
+  private spotUnder(event: MouseEvent) {
+    return this.spotIn((event.currentTarget as HTMLElement).getBoundingClientRect(), event);
+  }
+
+  private spotIn(box: DOMRect, event: MouseEvent) {
     const x = ((event.clientX - box.left) / box.width) * PAGE_W * 2;
     const y = ((event.clientY - box.top) / box.height) * PAGE_H;
     const right = x >= PAGE_W;
@@ -1287,6 +1389,9 @@ export class DiaryBook {
     event.preventDefault();
     this.sound.wake();
     const { face, x, y } = this.spotUnder(event);
+    const media = this.mediaAt(face, x, y);
+    if (media && face?.kind === 'page') return this.grabMedia(event, media, face.date);
+    this.chosen.set('');
     if (face?.kind === 'blank') this.activate(this.entries().at(-1)!.date);
     else if (face?.kind !== 'page') return;
     else {
@@ -1310,6 +1415,7 @@ export class DiaryBook {
 
   protected pageDragged(event: PointerEvent) {
     if (this.drawing()) return this.drawMoved(event);
+    if (this.move) return this.dragMedia(event);
     if (!this.dragging) return;
     const { face, x, y } = this.spotUnder(event);
     const entry = this.active();
@@ -1322,7 +1428,318 @@ export class DiaryBook {
 
   protected pageReleased(event: PointerEvent) {
     if (this.drawn?.pointer === event.pointerId) this.finishDrawing();
+    if (this.move?.pointer === event.pointerId) this.dropMedia();
     this.dragging = false;
+  }
+
+  // ---- Photos and videos ----
+
+  private mediaAt(face: Face | undefined, x: number, y: number): Media | undefined {
+    if (face?.kind !== 'page') return undefined;
+    const entry = this.entries().find(({ date }) => date === face.date);
+    return entry?.media.filter((media) => media.page === face.page && covers(media, x, y)).at(-1);
+  }
+
+  private grabMedia(event: PointerEvent, media: Media, date: string) {
+    this.finishWriting();
+    this.follow = false;
+    if (date !== this.activeDate()) this.activate(date);
+    // Without the caret, keys such as Delete are about the photo.
+    this.paper()!.nativeElement.blur();
+    const again = this.chosen() === media.id;
+    this.chosen.set(media.id);
+    // A finger has to choose a photo first, so that swiping past one doesn't move it.
+    if (event.pointerType === 'touch' && !again) return;
+    const { x, y } = this.spotUnder(event);
+    (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+    this.move = {
+      pointer: event.pointerId,
+      id: media.id,
+      date,
+      dx: media.x - x,
+      dy: media.y - y,
+      from: { x: event.clientX, y: event.clientY },
+      moved: false,
+    };
+  }
+
+  private dragMedia(event: PointerEvent) {
+    const move = this.move!;
+    if (event.pointerId !== move.pointer) return;
+    const far = Math.hypot(event.clientX - move.from.x, event.clientY - move.from.y);
+    if (!move.moved && far < 4) return;
+    move.moved = true;
+    const { face, x, y } = this.spotUnder(event);
+    let page: number | undefined;
+    if (face?.kind === 'page' && face.date === move.date) page = face.page;
+    // The empty page after the last day can be used as well.
+    else if (face?.kind === 'blank' && this.entries().at(-1)!.date === move.date) {
+      page = this.faces().indexOf(face) - this.starts().get(move.date)!;
+    }
+    if (page === undefined) return;
+    cancelAnimationFrame(this.moveFrame);
+    this.moveFrame = requestAnimationFrame(() =>
+      this.changeMedia(move.date, move.id, { page, x: x + move.dx, y: y + move.dy }, false),
+    );
+  }
+
+  private dropMedia() {
+    const { date, id, moved } = this.move!;
+    this.move = null;
+    if (!moved) return;
+    cancelAnimationFrame(this.moveFrame);
+    this.sound.tap();
+    this.changeMedia(date, id, {}, true);
+  }
+
+  private setMedia(date: string, change: (media: Media[]) => Media[], keep = true) {
+    const before = this.entries().find((entry) => entry.date === date);
+    if (!before) return;
+    const media = change(before.media);
+    const after = layOut(date, before.text, measureFallback, before.sketches, media);
+    this.finishWriting();
+    this.entries.update((entries) => entries.map((entry) => (entry === before ? after : entry)));
+    if (keep) this.saveEntry(after);
+    this.repaint();
+  }
+
+  protected changeMedia(date: string, id: string, change: Partial<Media>, keep: boolean) {
+    this.setMedia(
+      date,
+      (all) => all.map((media) => (media.id === id ? fitted({ ...media, ...change }) : media)),
+      keep,
+    );
+  }
+
+  protected raiseMedia(date: string, id: string) {
+    this.setMedia(date, (all) => [
+      ...all.filter((media) => media.id !== id),
+      ...all.filter((media) => media.id === id),
+    ]);
+  }
+
+  /** The files stay for a while, so this can be undone. They are cleared out later. */
+  protected takeOff(date: string, id: string) {
+    const entry = this.entries().find((one) => one.date === date);
+    const at = entry?.media.findIndex((media) => media.id === id) ?? -1;
+    if (!entry || at < 0) return;
+    const media = entry.media[at];
+    this.chosen.set('');
+    this.setMedia(date, (all) => all.filter((one) => one.id !== id));
+    const run = () => {
+      this.notice.set('');
+      this.noticeAction.set(null);
+      this.setMedia(date, (all) => [...all.slice(0, at), media, ...all.slice(at)]);
+      this.chosen.set(id);
+    };
+    const what = media.kind === 'video' ? 'Video' : 'Photo';
+    this.notify(`${what} taken off the page.`, 10_000, { label: 'Undo', run });
+  }
+
+  /** Returns whether a key was meant for the chosen photo. */
+  private chosenKey(event: KeyboardEvent): boolean {
+    const place = this.chosenPlace();
+    if (!place || event.ctrlKey || event.metaKey || event.altKey) return false;
+    const { media, date } = place;
+    const onButton = !!(event.target as HTMLElement).closest('button');
+    const steps: Record<string, [number, number]> = {
+      ArrowLeft: [-1, 0],
+      ArrowRight: [1, 0],
+      ArrowUp: [0, -1],
+      ArrowDown: [0, 1],
+    };
+    const step = steps[event.key];
+    if (step) {
+      const far = event.shiftKey ? 20 : 4;
+      const change = { x: media.x + step[0] * far, y: media.y + step[1] * far };
+      this.changeMedia(date, media.id, change, true);
+    } else if (event.key === 'Delete' || event.key === 'Backspace') this.takeOff(date, media.id);
+    else if (event.key === 'Escape') this.chosen.set('');
+    else if (event.key === 'Enter' && !onButton) void this.view(media.id);
+    else return false;
+    event.preventDefault();
+    return true;
+  }
+
+  protected viewUnder(event: MouseEvent) {
+    if (this.drawing() || this.turning()) return;
+    const { face, x, y } = this.spotUnder(event);
+    const media = this.mediaAt(face, x, y);
+    if (media) void this.view(media.id);
+  }
+
+  private allMedia(): Shown[] {
+    return this.entries().flatMap(({ date, media }) =>
+      [...media].sort((a, b) => a.page - b.page || a.y - b.y).map((one) => ({ media: one, date })),
+    );
+  }
+
+  /** Shows a photo or video large. */
+  protected async view(id: string) {
+    const { MediaViewer, VIEWER_SIZE } = await import('./media-viewer');
+    if (this.store.locked()) return;
+    const items = this.allMedia();
+    const data = { items, index: items.findIndex(({ media }) => media.id === id) };
+    if (data.index < 0) return;
+    const viewer = this.dialog.open(MediaViewer, { ...VIEWER_SIZE, data });
+    const shown: Shown | undefined = await firstValueFrom(viewer.afterClosed());
+    if (shown) await this.turnToMedia(shown);
+  }
+
+  protected async openAlbum() {
+    if (!(await this.unlock())) return;
+    const items = this.allMedia().reverse();
+    if (!items.length) {
+      this.notify('There are no photos or videos in the diary yet.');
+      return this.lockIfClosed();
+    }
+    const { AlbumDialog } = await import('./album-dialog');
+    const album = this.dialog.open(AlbumDialog, { data: items, restoreFocus: false });
+    const shown: Shown | undefined = await firstValueFrom(album.afterClosed());
+    if (shown) await this.turnToMedia(shown);
+    else this.lockIfClosed();
+  }
+
+  private async turnToMedia({ media, date }: Shown) {
+    if (this.store.locked()) return;
+    this.stopFollowing();
+    this.stopDrawing();
+    this.activate(date);
+    const entry = this.active()!;
+    const place = this.place(entry, media);
+    if (place.spread !== this.spread()) await this.turnTo(place.spread);
+    while (this.turning()) await new Promise((resolve) => setTimeout(resolve, 50));
+    if (this.store.locked()) return;
+    this.side.set(place.side);
+    this.paper()?.nativeElement.blur();
+    this.chosen.set(media.id);
+  }
+
+  protected chooseFiles(input: HTMLInputElement) {
+    if (this.store.locked() || !this.spread()) {
+      this.notify('Open the diary first, then add photos and videos.');
+      return;
+    }
+    input.click();
+  }
+
+  protected filesChosen(input: HTMLInputElement) {
+    const files = [...(input.files ?? [])];
+    input.value = '';
+    void this.addFiles(files);
+  }
+
+  protected filesOver(event: DragEvent) {
+    if (!event.dataTransfer?.types.includes('Files')) return;
+    // Otherwise the browser would leave the diary and show the file.
+    event.preventDefault();
+    this.dropping.set(!!this.spread() && !this.store.locked() && !this.dialog.openDialogs.length);
+  }
+
+  protected filesDropped(event: DragEvent) {
+    if (!event.dataTransfer?.types.includes('Files')) return;
+    event.preventDefault();
+    this.dropping.set(false);
+    if (this.dialog.openDialogs.length) return;
+    const pages = document.querySelector('.pages');
+    const box = pages?.getBoundingClientRect();
+    const inside =
+      box &&
+      event.clientX >= box.left &&
+      event.clientX <= box.right &&
+      event.clientY >= box.top &&
+      event.clientY <= box.bottom;
+    void this.addFiles([...event.dataTransfer.files], inside ? this.spotIn(box, event) : undefined);
+  }
+
+  protected filesPasted(event: ClipboardEvent) {
+    const data = event.clipboardData;
+    // Text copied from a document often comes with a picture of itself.
+    if (!data?.files.length || data.types.includes('text/plain')) return;
+    if (this.dialog.openDialogs.length || (event.target as HTMLElement).closest?.('input')) return;
+    event.preventDefault();
+    void this.addFiles([...data.files]);
+  }
+
+  private adding = false;
+
+  /** Puts files on the page: where they were dropped, or where there is room near the caret. */
+  private async addFiles(files: File[], spot?: { face?: Face; x: number; y: number }) {
+    if (!files.length || this.adding) return;
+    if (this.store.locked() || !this.spread() || this.turning()) {
+      return this.notify('Open the diary first, then add photos and videos.');
+    }
+    this.stopDrawing();
+    this.finishWriting();
+    if (spot?.face?.kind === 'page') this.activate(spot.face.date);
+    const date = this.activeDate();
+    if (!date) return;
+    this.adding = true;
+    this.notify('Adding…', Infinity);
+    const problems: string[] = [];
+    let last = '';
+    try {
+      const { importFile, ImportError } = await import('./media-import');
+      for (const file of files) {
+        try {
+          const { media, files: parts } = await importFile(file);
+          await this.store.addMedia(media.id, parts);
+          const entry = this.entries().find((one) => one.date === date);
+          if (!entry || this.store.locked()) return;
+          this.placeMedia(entry, media, last ? undefined : spot);
+          last = media.id;
+          this.touched();
+        } catch (error) {
+          // Locked in the meantime, which is no fault of the file.
+          if (this.store.locked()) return;
+          problems.push(
+            error instanceof ImportError
+              ? error.message
+              : `“${file.name}” could not be stored. The browser may be out of space.`,
+          );
+        }
+      }
+    } finally {
+      this.adding = false;
+      this.notice.set('');
+    }
+    if (last) {
+      const shown = this.allMedia().find(({ media }) => media.id === last);
+      if (shown) await this.turnToMedia(shown);
+      this.sound.tap();
+    }
+    if (problems.length) this.notify(problems.slice(0, 3).join(' '), 12_000);
+  }
+
+  private placeMedia(
+    entry: EntryLayout,
+    added: Pick<Media, 'id' | 'kind' | 'type' | 'previewType' | 'aspect' | 'seconds'>,
+    spot?: { face?: Face; x: number; y: number },
+  ) {
+    const dropped = spot?.face?.kind === 'page' && spot.face.date === entry.date;
+    const caret = caretAt(entry, this.selection()[1]);
+    const media: Media = {
+      ...added,
+      page: dropped && spot.face?.kind === 'page' ? spot.face.page : caret.page,
+      x: spot?.x ?? PAGE_W / 2,
+      y: spot?.y ?? PAGE_H / 2,
+      width: Math.max(150, Math.min(260, 215 * Math.sqrt(added.aspect))),
+      angle: (Math.random() - 0.5) * 0.09,
+      style: 'tape',
+    };
+    const taken = (page: number) => [
+      ...entry.media.filter((one) => one.page === page).map(reachOf),
+      ...entry.rows
+        .filter((row) => row.page === page && row.stops.length > 1)
+        .map(({ y, stops }) => ({
+          x: stops[0].x,
+          y: y - 24,
+          width: stops[stops.length - 1].x - stops[0].x + 8,
+          height: LINE_H + 4,
+        })),
+    ];
+    const placed = dropped ? fitted(media) : findRoom(media, taken);
+    this.setMedia(entry.date, (all) => [...all, placed]);
   }
 
   // ---- Drawing ----
@@ -1338,6 +1755,7 @@ export class DiaryBook {
     this.companion.cancel();
     this.stopFollowing();
     this.paper()!.nativeElement.blur();
+    this.chosen.set('');
     this.drawing.set(true);
   }
 
@@ -1359,14 +1777,19 @@ export class DiaryBook {
     this.erasing.set(false);
   }
 
-  private saveEntry({ date, text, sketches }: EntryLayout) {
-    this.store.save(sketches.length ? { date, text, sketches } : { date, text });
+  private saveEntry({ date, text, sketches, media }: EntryLayout) {
+    this.store.save({
+      date,
+      text,
+      ...(sketches.length ? { sketches } : {}),
+      ...(media.length ? { media } : {}),
+    });
   }
 
   private setSketches(date: string, sketches: Sketch[]) {
     const before = this.entries().find((entry) => entry.date === date);
     if (!before) return;
-    const after = layOut(date, before.text, measureFallback, sketches);
+    const after = layOut(date, before.text, measureFallback, sketches, before.media);
     this.entries.update((entries) => entries.map((entry) => (entry === before ? after : entry)));
     this.saveEntry(after);
   }

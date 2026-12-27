@@ -10,7 +10,7 @@ import { MatButtonModule } from '@angular/material/button';
 import { MAT_DIALOG_DATA, MatDialogModule, MatDialogRef } from '@angular/material/dialog';
 import { MatFormFieldModule } from '@angular/material/form-field';
 import { MatInputModule } from '@angular/material/input';
-import { Backup, parseBackup } from './backup';
+import { OpenBackup, openBackup } from './backup-file';
 import { DiaryStore, LockState, Restored } from './diary-store';
 
 /** Brings back a backup file. Closes with what was restored. */
@@ -28,10 +28,18 @@ import { DiaryStore, LockState, Restored } from './diary-store';
             Days from the backup are added to this diary. Nothing you have written here is removed.
           }
         </p>
-        <input #file type="file" accept=".json,application/json" hidden (change)="choose()" />
+        <input #file type="file" accept=".json,.diary" hidden (change)="choose(file)" />
+        <input #folder type="file" webkitdirectory hidden (change)="choose(folder)" />
         <button matButton="outlined" type="button" [disabled]="busy()" (click)="file.click()">
           {{ backup() ? 'Choose another file' : 'Choose file' }}
         </button>
+        <button matButton type="button" [disabled]="busy()" (click)="folder.click()">
+          Choose backup folder
+        </button>
+        <p class="hint">
+          Automatic backups keep photos and videos beside the backup, so choose their folder. The
+          newest backup in it is used.
+        </p>
         @if (backup()) {
           <p class="chosen">{{ fileName() }}</p>
           <mat-form-field>
@@ -58,6 +66,11 @@ import { DiaryStore, LockState, Restored } from './diary-store';
       margin: 0 0 12px;
     }
 
+    .hint {
+      margin-top: 8px;
+      font-size: 0.85em;
+    }
+
     .chosen {
       margin-top: 12px;
       overflow-wrap: anywhere;
@@ -77,26 +90,24 @@ import { DiaryStore, LockState, Restored } from './diary-store';
 export class RestoreDialog {
   private readonly store = inject(DiaryStore);
   private readonly dialog = inject<MatDialogRef<RestoreDialog, Restored>>(MatDialogRef);
-  private readonly file = viewChild.required<ElementRef<HTMLInputElement>>('file');
   private readonly passcode = viewChild<ElementRef<HTMLInputElement>>('passcode');
 
   /** True when there is no working diary here, so the backup brings its own lock. */
   protected readonly adopting = inject<LockState>(MAT_DIALOG_DATA) !== 'set';
-  protected readonly backup = signal<Backup | null>(null);
+  protected readonly backup = signal<OpenBackup | null>(null);
   protected readonly fileName = signal('');
   protected readonly busy = signal(false);
   protected readonly error = signal('');
 
-  protected async choose() {
-    const input = this.file().nativeElement;
-    const file = input.files?.[0];
+  protected async choose(input: HTMLInputElement) {
+    const files = [...(input.files ?? [])];
     input.value = '';
-    if (!file) return;
+    if (!files.length) return;
     this.error.set('');
-    const backup = await file.text().then(parseBackup, () => null);
+    const backup = await openBackup(files).catch(() => null);
     this.backup.set(backup);
-    this.fileName.set(file.name);
-    if (!backup) this.error.set('That file isn’t a diary backup, or it is damaged.');
+    this.fileName.set(backup?.file.name ?? '');
+    if (!backup) this.error.set('There is no diary backup there, or it is damaged.');
   }
 
   protected async submit(event: Event) {
@@ -107,7 +118,11 @@ export class RestoreDialog {
     this.error.set('');
     this.dialog.disableClose = true;
     try {
-      const restored = await this.store.restore(backup, this.passcode()?.nativeElement.value ?? '');
+      const restored = await this.store.restore(
+        backup.backup,
+        this.passcode()?.nativeElement.value ?? '',
+        backup.media,
+      );
       if (restored) return this.dialog.close(restored);
       this.error.set('That passcode doesn’t open this backup. Try again.');
     } catch {

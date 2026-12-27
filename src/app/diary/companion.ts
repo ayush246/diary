@@ -24,7 +24,7 @@ Answer directly if you are asked something. Do not summarise the entry, praise t
 Write in the language of the latest entry. Use plain sentences only: no lists, headings, quotation marks around the reply, emoji or markdown.
 If the entry suggests the person may hurt themselves or is in danger, say plainly that you are worried and that they deserve help from a real person now: someone they trust, or their local emergency number or crisis line.`;
 
-const SEEING = `The person also draws in you by hand. You can see the attached drawing. Say what it seems to show, warmly and in plain words, together with what was written if there is anything. It is a quick doodle: when you are not sure what it is, say what it reminds you of and ask. Never criticise or grade a drawing.`;
+const SEEING = `The person also draws in you by hand and sticks in photos. You can see the attached pictures. Say what they seem to show, warmly and in plain words, together with what was written if there is anything. Drawings are quick doodles: when you are not sure what something is, say what it reminds you of and ask. Never guess who a person in a photo is, and never criticise or grade a picture.`;
 
 export interface Day {
   date: string;
@@ -88,7 +88,7 @@ export function promptFor(days: Day[], date: string, drawn = false): string {
   const parts = recent.length ? [`Earlier days:\n\n${recent.join('\n\n')}`] : [];
   if (drawn && !latest) {
     parts.push(
-      `On ${headingFor(date)} they wrote nothing, but drew the attached picture. Reply to it.`,
+      `On ${headingFor(date)} they wrote nothing, but put the attached pictures on the page. Reply to them.`,
     );
     return parts.join('\n\n');
   }
@@ -97,7 +97,7 @@ export function promptFor(days: Day[], date: string, drawn = false): string {
       ? `The latest entry, to reply to:\n\n${headingFor(date)}:\n${latest}`
       : `It is ${headingFor(date)} and the page is still empty. Instead of a reply, write one short question that makes it easy to start writing.`,
   );
-  if (drawn) parts.push('The attached picture is what they drew beside this entry.');
+  if (drawn) parts.push('The attached pictures are what they put beside this entry.');
   return parts.join('\n\n');
 }
 

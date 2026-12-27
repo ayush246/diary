@@ -14,6 +14,9 @@
       <div
         class="pages"
         [class.drawing]="drawing()"
+        [class.arranging]="chosenPlace()"
+        [class.dropping]="dropping()"
+        (dblclick)="viewUnder($event)"
         (pointerdown)="pagePressed($event)"
         (pointermove)="pageDragged($event)"
         (pointerup)="pageReleased($event)"
@@ -54,6 +57,22 @@
           (focus)="focused.set(true)"
           (blur)="focused.set(false)"
         ></textarea>
+      }
+
+      @if (chosenPlace(); as at) {
+        @defer (on immediate) {
+          <app-media-tools
+            [media]="at.media"
+            [scale]="scale()"
+            [above]="at.above"
+            [style.left.px]="at.x"
+            [style.top.px]="at.y"
+            (change)="changeMedia(at.date, at.media.id, $event.change, $event.keep)"
+            (view)="view(at.media.id)"
+            (raise)="raiseMedia(at.date, at.media.id)"
+            (remove)="takeOff(at.date, at.media.id)"
+          />
+        }
       }
 
       <div class="ribbon" aria-hidden="true"></div>
@@ -332,11 +351,11 @@
         <button
           matIconButton
           type="button"
-          [attr.aria-label]="sound.muted() ? 'Turn sound on' : 'Turn sound off'"
-          [matTooltip]="sound.muted() ? 'Turn sound on' : 'Turn sound off'"
-          (click)="sound.toggle()"
+          aria-label="Add photos or videos"
+          matTooltip="Add photos or videos"
+          (click)="chooseFiles(files)"
         >
-          <mat-icon>{{ sound.muted() ? 'volume_off' : 'volume_up' }}</mat-icon>
+          <mat-icon>add_photo_alternate</mat-icon>
         </button>
         <button
           matIconButton
@@ -389,7 +408,7 @@
       </button>
       <button mat-menu-item type="button" (click)="askDiary(true)">
         <mat-icon>visibility</mat-icon>
-        <span>Look at my drawing</span>
+        <span>Look at my pictures</span>
       </button>
       <button mat-menu-item type="button" (click)="askForPicture('sketch')">
         <mat-icon>gesture</mat-icon>
@@ -405,6 +424,14 @@
       </button>
     </mat-menu>
     <mat-menu #more="matMenu">
+      <button mat-menu-item type="button" (click)="openAlbum()">
+        <mat-icon>photo_library</mat-icon>
+        <span>Photo album</span>
+      </button>
+      <button mat-menu-item type="button" (click)="sound.toggle()">
+        <mat-icon>{{ sound.muted() ? 'volume_off' : 'volume_up' }}</mat-icon>
+        <span>{{ sound.muted() ? 'Turn sound on' : 'Turn sound off' }}</span>
+      </button>
       <button mat-menu-item type="button" (click)="discard()">
         <mat-icon>local_fire_department</mat-icon>
         <span>Let go of a page</span>
@@ -430,7 +457,21 @@
     </mat-menu>
   </nav>
 
-  <p class="notice" role="status" [hidden]="!notice()">{{ notice() }}</p>
+  <input
+    #files
+    type="file"
+    accept="image/*,video/*"
+    multiple
+    hidden
+    (change)="filesChosen(files)"
+  />
+
+  <p class="notice" role="status" [hidden]="!notice()">
+    {{ notice() }}
+    @if (noticeAction(); as action) {
+      <button matButton type="button" (click)="action.run()">{{ action.label }}</button>
+    }
+  </p>
 
   @if (store.damaged() && !store.locked() && !store.failed()) {
     <p class="warning" role="alert">

@@ -8,10 +8,11 @@ A personal diary that looks and feels like a real one. You type, and a fountain 
 
 - **Writes by hand.** A pen follows every letter stroke by stroke, with sounds to match. Pages and the cover turn like paper and board.
 - **Lets you draw.** Five inks, three nibs, an eraser and undo.
+- **Holds photos and videos.** They are stuck onto the page, and the handwriting flows around them. Move, turn, resize, frame and caption them, or see them all in the photo album.
 - **Changes its look.** Five diaries to choose from: Heirloom, Midnight, Wildflower, Field notes and Indigo waves.
 - **Locks.** A passcode encrypts everything. The diary locks when you close it, or after five minutes without use.
 - **Backs itself up.** Encrypted copies can go to a folder you choose, or you can download one.
-- **Writes and draws back.** With a language model running on your own computer, the diary can reply to an entry, look at your drawings, or turn a day or a week into pictures.
+- **Writes and draws back.** With a language model running on your own computer, the diary can reply to an entry, look at your drawings and photos, or turn a day or a week into pictures.
 - **Lets go.** Burn, tear up, crumple or shred a page. It is deleted for good.
 
 | A day as a picture story | Letting go of a page |
@@ -40,18 +41,28 @@ Replies and pictures come from [Ollama](https://ollama.com), a free program that
 2. Get the model the diary prefers: `ollama pull qwen3.5:4b` (3.3 GB).
 3. Write something, then press <kbd>Ctrl</kbd>+<kbd>Enter</kbd> or use the quill button.
 
-If that model is missing, the diary uses another one you have installed. Looking at drawings needs a model that can see images. The first reply can take a minute while the model loads.
+If that model is missing, the diary uses another one you have installed. Looking at pictures needs a model that can see images. The first reply can take a minute while the model loads.
 
 This works when the diary is opened on `localhost`. To use it from another address, add that address to Ollama's `OLLAMA_ORIGINS` setting.
 
 The model is small and makes mistakes. Don't rely on it for advice or in an emergency.
 
+### Adding photos and videos
+
+Use the picture button, drag files onto a page, or paste a picture. Click one to select it, then drag it or use the handles and buttons around it. On a touch screen, tap first and then drag. Double-click to see it large or play it.
+
+| | Photos | Videos |
+| --- | --- | --- |
+| Which | Whatever your browser can open. Edge and Chrome can't open HEIC. | Whatever your browser can play, up to 150 MB |
+| What is kept | A copy of at most 2048 pixels a side | The file as it is |
+| Hidden details, such as where it was taken | Removed | **Kept** |
+
 ## Privacy and your data
 
 - **Where it lives.** Entries stay in this browser, in IndexedDB. There is no account and no server that receives them. Clearing the site's data deletes the diary, so set up a backup.
-- **How it is encrypted.** The passcode is stretched with PBKDF2-SHA-256 (600,000 rounds) and unlocks a random key. Entries are encrypted with AES-256-GCM, and their dates are hidden too.
-- **What isn't encrypted.** The chosen theme, the sound setting, and whether you have asked for a reply before.
-- **What the model sees.** The open day, up to five written days before it, and your drawings, or the past week for "My week in pictures". They go unencrypted to Ollama at `127.0.0.1` and nowhere else. Ollama's cloud models are never used.
+- **How it is encrypted.** Photos and videos are encrypted too. The passcode is stretched with PBKDF2-SHA-256 (600,000 rounds) and unlocks a random key. Everything is encrypted with AES-256-GCM, and the dates of entries are hidden too.
+- **What isn't encrypted.** The chosen theme, the sound setting, and whether you have asked for a reply before. The number and sizes of photos and videos can be seen. A copy you save from the viewer is an ordinary file.
+- **What the model sees.** The open day, up to five written days before it, your drawings, and up to two photos or video stills from the open day, or the past week for "My week in pictures". They go unencrypted to Ollama at `127.0.0.1` and nowhere else. Ollama's cloud models are never used.
 - **What goes online.** The page loads its interface fonts and icons from Google Fonts. Your writing is never part of that.
 
 ### Backups
@@ -62,6 +73,8 @@ The model is small and makes mistakes. Don't rely on it for advice or in an emer
 | When | Within about two minutes of a change, and when the diary closes | When you ask |
 | Works in | Edge and Chrome on a computer | Any browser that opens the diary |
 | Keeps | The latest 14 files and the last of each month | Whatever you keep |
+
+Automatic backups store each photo and video once, as separate files in the same folder. Keep them together, and choose the whole folder when you restore. A downloaded backup has everything in one file, which ends in `.diary` when there are photos.
 
 To bring entries back, choose **Restore a backup** and enter the passcode the backup was made with. Restoring adds to what is there and does not remove anything.
 
@@ -90,8 +103,9 @@ Everything is in [`src/app/diary`](src/app/diary), with colours for the desk, pe
 | Handwriting and page layout | `hand.ts`, `ink.ts`, `layout.ts` |
 | Paper, covers and themes | `paper.ts`, `texture.ts`, `themes.ts`, `page-turn.ts` |
 | Drawings | `sketch.ts` |
+| Photos and videos | `media.ts`, `prints.ts`, `media-*.ts`, `album-dialog.ts` |
 | Encryption and storage | `vault.ts`, `diary-store.ts`, `records.ts` |
-| Backups | `backup.ts`, `auto-backup.ts` |
+| Backups | `backup.ts`, `backup-file.ts`, `auto-backup.ts` |
 | Replies and pictures | `companion.ts`, `look.ts`, `illustrate.ts`, `doodles.ts` |
 | Destroying pages | `discard.ts` |
 | Sounds | `diary-sound.ts` |
